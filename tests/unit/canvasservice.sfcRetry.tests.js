@@ -186,7 +186,7 @@ function fakeWopiHost({tokenValid = true} = {}) {
   jest.spyOn(storage, 'headObject').mockResolvedValue({ContentLength: 1});
   jest.spyOn(storage, 'createReadStream').mockResolvedValue({readStream: {}});
   jest.spyOn(utils, 'postRequestPromise').mockImplementation(async (...args) => {
-    const override = args[8]['X-WOPI-Override'];
+    const override = args[2].headers['X-WOPI-Override'];
     const reject = statusCode => {
       throw Object.assign(new Error(`WOPI ${override} ${statusCode}`), {statusCode});
     };

@@ -69,13 +69,10 @@ describe('DocsCoServer sendServerRequest', () => {
     expect(postRequestPromise).toHaveBeenCalledWith(
       ctx,
       'https://example.com/callback',
-      JSON.stringify(dataObject),
-      undefined,
-      undefined,
-      expect.anything(),
-      undefined,
-      expect.anything(),
-      {'Content-Type': 'application/json', Connection: 'close'}
+      expect.objectContaining({
+        data: JSON.stringify(dataObject),
+        headers: {'Content-Type': 'application/json', Connection: 'close'}
+      })
     );
   });
 });

@@ -534,7 +534,13 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
           authorization = utils.fillJwtForRequest(ctx, {url: uri}, secret, false);
         }
-        const getRes = yield utils.downloadUrlPromise(ctx, uri, tenDownloadTimeout, tenMaxDownloadBytes, authorization, isInJwtToken, opt_headers);
+        const getRes = yield utils.downloadUrlPromise(ctx, uri, {
+          timeout: tenDownloadTimeout,
+          limit: tenMaxDownloadBytes,
+          authorization,
+          isInJwtToken,
+          headers: opt_headers
+        });
         data = getRes.body;
         sha256 = getRes.sha256;
         res = constants.NO_ERROR;
