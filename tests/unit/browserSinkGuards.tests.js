@@ -193,15 +193,15 @@ describe('downloadFile refuses a request that resolves to no source', () => {
     download.mockClear();
     const partial = await postDownloadFileBody({token: await mintBrowser({fileInfo: {Size: 10}}), userAuth});
     expect(partial.status).toBe(200);
-    expect(download.mock.calls[0][5]).toBe(false);
+    expect(download.mock.calls[0][2].isInJwtToken).toBe(false);
 
     // the same request with userAuth inside the token is the legitimate one
     download.mockClear();
     const signed = await postDownloadFileBody({token: await mintBrowser({fileInfo: {Size: 10}, userAuth})});
     expect(signed.status).toBe(200);
-    expect(download.mock.calls[0][5]).toBe(true);
+    expect(download.mock.calls[0][2].isInJwtToken).toBe(true);
     // and a privileged fetch refuses to follow a redirect, because the target of one is not signed
-    expect(typeof download.mock.calls[0][8]).toBe('function');
+    expect(typeof download.mock.calls[0][2].beforeRedirect).toBe('function');
     cfgFalse.mockRestore();
   });
 
@@ -224,9 +224,9 @@ describe('downloadFile refuses a request that resolves to no source', () => {
       download.mockClear();
       const res = await postDownloadFileBody({token: await mintBrowser(payload), ...body});
       expect(res.status).toBe(200);
-      expect(download.mock.calls[0][5]).toBe(expected);
+      expect(download.mock.calls[0][2].isInJwtToken).toBe(expected);
       // redirects are blocked exactly where the privilege was granted, and left alone where it was not
-      expect(typeof download.mock.calls[0][8]).toBe(expected ? 'function' : 'undefined');
+      expect(typeof download.mock.calls[0][2].beforeRedirect).toBe(expected ? 'function' : 'undefined');
     }
     cfgFalse.mockRestore();
   });
@@ -243,7 +243,7 @@ describe('downloadFile refuses a request that resolves to no source', () => {
     const permissive = await postDownloadFileBody({token: partial, url: 'http://storage/unsigned.pdf', fileType: 'pdf'});
     expect(permissive.status).toBe(200);
     expect(download.mock.calls[0][1]).toBe('http://storage/unsigned.pdf');
-    expect(download.mock.calls[0][5]).toBe(false);
+    expect(download.mock.calls[0][2].isInJwtToken).toBe(false);
     cfgFalse.mockRestore();
     download.mockClear();
 
