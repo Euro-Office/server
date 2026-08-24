@@ -48,6 +48,7 @@ const utils = require('./../../Common/sources/utils');
 const constants = require('./../../Common/sources/constants');
 const commonDefines = require('./../../Common/sources/commondefines');
 const docsCoServer = require('./DocsCoServer');
+const jwtService = require('./jwtService');
 const canvasService = require('./canvasservice');
 const wopiClient = require('./wopiClient');
 const storage = require('./../../Common/sources/storage/storage-base');
@@ -270,6 +271,14 @@ async function convertFromChanges(
 function parseIntParam(val) {
   return typeof val === 'string' ? parseInt(val) : val;
 }
+// withAuthorization attaches our outbox credential to the source fetch, so the url itself must be signed and not merely accompanied by a valid token
+function isSignedSource(authRes, url) {
+  // the handler picks a source by truthiness, so a signed null, '' or 0 is not a source at all: it would leave the raw body as the script
+  if (!authRes.isDecoded || 'string' !== typeof url || 0 === url.length) {
+    return false;
+  }
+  return !!authRes.signedParams && authRes.signedParams.url === url;
+}
 
 function convertRequest(req, res, isJson) {
   return co(function* () {
@@ -279,7 +288,7 @@ function convertRequest(req, res, isJson) {
       yield ctx.initTenantCache();
       ctx.logger.info('convertRequest start');
       let params;
-      const authRes = yield docsCoServer.getRequestParams(ctx, req);
+      const authRes = yield docsCoServer.getRequestParams(ctx, req, constants.JWT_PURPOSE_CONVERTER);
       if (authRes.code === constants.NO_ERROR) {
         params = authRes.params;
       } else {
@@ -366,7 +375,7 @@ function convertRequest(req, res, isJson) {
         const encryptedPassword = yield utils.encryptPassword(ctx, params.password);
         cmd.setPassword(encryptedPassword);
       }
-      if (authRes.isDecoded) {
+      if (isSignedSource(authRes, params.url)) {
         cmd.setWithAuthorization(true);
       }
       let thumbnail = params.thumbnail;
@@ -466,7 +475,7 @@ function builderRequest(req, res) {
       ctx.initFromRequest(req);
       yield ctx.initTenantCache();
       ctx.logger.info('builderRequest start');
-      const authRes = yield docsCoServer.getRequestParams(ctx, req);
+      const authRes = yield docsCoServer.getRequestParams(ctx, req, constants.JWT_PURPOSE_DOCBUILDER);
       const params = authRes.params;
       let docId = params.key;
       ctx.setDocId(docId);
@@ -476,6 +485,12 @@ function builderRequest(req, res) {
       let end = false;
       const needCreateId = !docId;
       const isInBody = req.body && Buffer.isBuffer(req.body) && req.body.length > 0;
+      // a url that only the merge supplied is as unsigned as a body script, so the source counts as signed only when the token itself named it
+      const hasSource = !!params.url || isInBody;
+      const unsignedScript = hasSource && !isSignedSource(authRes, params.url);
+      if (constants.NO_ERROR === error && unsignedScript && !jwtService.allowUnsignedSource(ctx, authRes, constants.JWT_PURPOSE_DOCBUILDER)) {
+        error = constants.VKEY;
+      }
       if (error === constants.NO_ERROR && (params.key || params.url || isInBody)) {
         if (needCreateId) {
           const task = yield* taskResult.addRandomKeyTask(ctx, undefined, 'bld_', 8);
@@ -485,7 +500,7 @@ function builderRequest(req, res) {
         const cmd = new commonDefines.InputCommand();
         cmd.setCommand('builder');
         cmd.setBuilderParams({argument: params.argument});
-        if (authRes.isDecoded) {
+        if (isSignedSource(authRes, params.url)) {
           cmd.setWithAuthorization(true);
         }
         cmd.setDocId(docId);
@@ -722,24 +737,25 @@ function getConverterHtmlHandler(req, res) {
         constants.AVS_OFFICESTUDIO_FILE_UNKNOWN === formatChecker.getFormatFromString(targetext)
       ) {
         ctx.logger.debug(
-          'convert-and-edit-handler invalid params: WOPISrc=%s; access_token=%s; targetext=%s; docId=%s',
+          'convert-and-edit-handler invalid params: WOPISrc=%s; hasAccessToken=%s; targetext=%s; docId=%s',
           wopiSrc,
-          access_token,
+          !!access_token,
           targetext,
           docId
         );
         utils.fillResponse(req, res, new commonDefines.ConvertStatus(constants.CONVERT_PARAMS), isJson);
         return;
       }
-      // bug 83205: this token is always minted by getConverterHtml, so require it regardless of token.enable.browser
+      // this token is always minted by getConverterHtml, so require it regardless of token.enable.browser
       const token = req.query['token'];
-      const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.WopiConvert);
+      // the derived key and the payload rule are bound by one policy
+      const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, constants.JWT_PURPOSE_WOPI_CONVERT);
       if (checkJwtRes.decoded) {
         docId = checkJwtRes.decoded.docId;
-        // bug 83205: take the callback target from the signed token, never from the query
+        // take the callback target from the signed token, never from the query
         wopiSrc = checkJwtRes.decoded.wopiSrc;
       } else {
-        ctx.logger.debug('convert-and-edit-handler invalid token %j', token);
+        ctx.logger.debug('convert-and-edit-handler invalid token');
         utils.fillResponse(req, res, new commonDefines.ConvertStatus(constants.VKEY), isJson);
         return;
       }
@@ -786,3 +802,5 @@ exports.convertTo = convertTo;
 exports.convertAndEdit = convertAndEdit;
 exports.getConverterHtmlHandler = getConverterHtmlHandler;
 exports.builder = builderRequest;
+// test-only surface: production code reaches this through convertRequest and builderRequest
+exports.isSignedSource = isSignedSource;
