@@ -362,7 +362,17 @@ function changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, htt
  * @param {boolean} opt_returnStream - Optional flag to return stream.
  * @returns {Promise<{response: axios.AxiosResponse, sha256: string|null, body: Buffer|null, stream: NodeJS.ReadableStream|null}>} - A promise that resolves to object containing response, sha256 hash, and body (null if opt_streamWriter is provided).
  */
-async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorization, opt_filterPrivate, opt_headers, opt_returnStream) {
+async function downloadUrlPromise(
+  ctx,
+  uri,
+  optTimeout,
+  optLimit,
+  opt_Authorization,
+  opt_filterPrivate,
+  opt_headers,
+  opt_returnStream,
+  opt_beforeRedirect
+) {
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
   const tenTokenOutboxHeader = ctx.getCfg('services.CoAuthoring.token.outbox.header', cfgTokenOutboxHeader);
   const tenTokenOutboxPrefix = ctx.getCfg('services.CoAuthoring.token.outbox.prefix', cfgTokenOutboxPrefix);
@@ -399,7 +409,8 @@ async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorizat
     responseType: 'stream',
     headers,
     signal: optTimeout?.wholeCycle && AbortSignal.timeout ? AbortSignal.timeout(ms(optTimeout.wholeCycle)) : undefined,
-    timeout: optTimeout?.connectionAndInactivity ? ms(optTimeout.connectionAndInactivity) : undefined
+    timeout: optTimeout?.connectionAndInactivity ? ms(optTimeout.connectionAndInactivity) : undefined,
+    beforeRedirect: opt_beforeRedirect
   };
   try {
     const response = await axios(axiosConfig);
@@ -1105,6 +1116,38 @@ function isEmptyObject(val) {
   return !(val && Object.keys(val).length);
 }
 exports.isEmptyObject = isEmptyObject;
+// Overlay a verified JWT's claims onto a params object: base claims first, then payload, then query win.
+// JSON.parse gives `__proto__` as an own property and Object.assign writes it through the setter, so a token carrying one would install
+// inherited fields that Object.keys and every gate rule miss while the consumer reads them as ordinary values.
+const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function assignOwnSafe(target, source) {
+  for (const key of Object.keys(source)) {
+    if (!UNSAFE_MERGE_KEYS.has(key)) {
+      target[key] = source[key];
+    }
+  }
+  return target;
+}
+// A signed url authorizes that url and nothing further, so a privileged fetch must not follow a redirect: the target is not signed,
+// and the direct-request exemption granted for the first hop would carry over to it.
+function blockPrivilegedRedirect(_options, responseDetails) {
+  const err = new Error(`redirect ${responseDetails.statusCode} blocked for a url whose privileges cannot follow it`);
+  err.statusCode = responseDetails.statusCode;
+  throw err;
+}
+exports.blockPrivilegedRedirect = blockPrivilegedRedirect;
+exports.assignOwnSafe = assignOwnSafe;
+function mergeJwtDecodedParams(target, decoded) {
+  assignOwnSafe(target, decoded);
+  if (!isEmptyObject(decoded.payload)) {
+    assignOwnSafe(target, decoded.payload);
+  }
+  if (!isEmptyObject(decoded.query)) {
+    assignOwnSafe(target, decoded.query);
+  }
+  return target;
+}
+exports.mergeJwtDecodedParams = mergeJwtDecodedParams;
 function getSecretByElem(secretElem) {
   let secret;
   if (secretElem) {
@@ -1142,7 +1185,7 @@ function getJwtHsKey(secret) {
 }
 exports.getJwtHsKey = getJwtHsKey;
 
-// bug 83205: derive a per-purpose secret so a token minted for one flow cannot verify as a token of another
+// derive a per-purpose secret so a token minted for one flow cannot verify as a token of another
 function deriveSecret(secret, purpose) {
   if (!purpose || null == secret || 0 === secret.length) {
     return undefined;
