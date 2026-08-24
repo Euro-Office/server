@@ -29,7 +29,7 @@
         "node-cache": "5.1.2",
         "node-statsd": "0.1.1",
         "nodemailer": "6.10.0",
-        "request-filtering-agent": "1.0.5",
+        "request-filtering-agent": "2.0.1",
         "rhea": "3.0.3",
         "uri-js-replace": "1.0.1",
         "win-ca": "3.5.1"
@@ -7420,20 +7420,12 @@
       "integrity": "sha512-FIqgj2EUvTa7R50u0rGsyTftzjYmv/a3hO345bZNrqabNqjtgiDMgmo4mkUjd+nzU5oF3dClKqFIPUKybUyqoQ=="
     },
     "node_modules/request-filtering-agent": {
-      "version": "1.0.5",
-      "resolved": "https://registry.npmjs.org/request-filtering-agent/-/request-filtering-agent-1.0.5.tgz",
-      "integrity": "sha512-zkO5wg1VhoPqz5FIIXLY+iEveiX+p6A/i++SS4ZXd0UDms6VtHLLYLw9hQnIbMsKbYwHgzhNeIis7jMncoG9ag==",
-      "deprecated": "This version is not maintain. Please upgrade to the latest version.",
+      "version": "2.0.1",
+      "resolved": "https://registry.npmjs.org/request-filtering-agent/-/request-filtering-agent-2.0.1.tgz",
+      "integrity": "sha512-QvD3qwthEt9J+2hCdQ3wTn3Z/ZsgyiMECjY9yVJ0F8FtnGfNQG+dRz65eKayYRHIRQ6OGjH8Zuqr1lw7G6pz1Q==",
+      "license": "MIT",
       "dependencies": {
-        "ipaddr.js": "^1.9.1"
-      }
-    },
-    "node_modules/request-filtering-agent/node_modules/ipaddr.js": {
-      "version": "1.9.1",
-      "resolved": "https://registry.npmjs.org/ipaddr.js/-/ipaddr.js-1.9.1.tgz",
-      "integrity": "sha512-0KI/607xoxSToH7GjN1FfSbLoU0+btTicjsQSWQlh/hZykN8KpmMf7uYwPW3R+akZ6R/w18ZlXSHBYXiYUPO3g==",
-      "engines": {
-        "node": ">= 0.10"
+        "ipaddr.js": "^2.1.0"
       }
     },
     "node_modules/require-in-the-middle": {
