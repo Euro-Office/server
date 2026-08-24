@@ -71,6 +71,7 @@ const staticRouter = require('./routes/static');
 const infoRouter = require('./routes/info');
 const metaRouter = require('./routes/meta');
 const baseUrlHandler = require('./routes/baseurl');
+const {createCheckEnable} = require('./middleware/checkEnable');
 const ms = require('ms');
 const aiProxyHandler = require('./ai/aiProxyHandler');
 const runtimeConfigManager = require('./../../Common/sources/runtimeConfigManager');
@@ -79,6 +80,8 @@ const {startHttpServer} = require('./serverStartup');
 
 const cfgWopiEnable = config.get('wopi.enable');
 const cfgWopiDummyEnable = config.get('wopi.dummy.enable');
+const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilderEnable');
+const cfgConvertServiceEnable = config.get('services.CoAuthoring.server.convertServiceEnable');
 const cfgHtmlTemplate = config.get('wopi.htmlTemplate');
 const cfgTokenEnableBrowser = config.get('services.CoAuthoring.token.enable.browser');
 const cfgTokenEnableRequestInbox = config.get('services.CoAuthoring.token.enable.request.inbox');
@@ -247,13 +250,26 @@ docsCoServer.install(server, app, startupError => {
   const urleEcodedParser = bodyParser.urlencoded({extended: false});
   const forms = multer();
 
+  const checkDocbuilderEnable = createCheckEnable('checkDocbuilderEnable', 403, ctx =>
+    ctx.getCfg('services.CoAuthoring.server.docbuilderEnable', cfgDocbuilderEnable)
+  );
+  const checkConvertServiceEnable = createCheckEnable('checkConvertServiceEnable', 403, ctx =>
+    ctx.getCfg('services.CoAuthoring.server.convertServiceEnable', cfgConvertServiceEnable)
+  );
+  const checkWopiEnable = createCheckEnable('checkWopiEnable', 404, ctx => ctx.getCfg('wopi.enable', cfgWopiEnable));
+  const checkWopiDummyEnable = createCheckEnable(
+    'checkWopiDummyEnable',
+    404,
+    ctx => ctx.getCfg('wopi.enable', cfgWopiEnable) && ctx.getCfg('wopi.dummy.enable', cfgWopiDummyEnable)
+  );
+
   app.get('/coauthoring/CommandService.ashx', utils.checkClientIp, rawFileParser, docsCoServer.commandFromServer);
   app.post('/coauthoring/CommandService.ashx', utils.checkClientIp, rawFileParser, docsCoServer.commandFromServer);
   app.post('/command', utils.checkClientIp, rawFileParser, docsCoServer.commandFromServer);
 
-  app.get('/ConvertService.ashx', utils.checkClientIp, rawFileParser, converterService.convertXml);
-  app.post('/ConvertService.ashx', utils.checkClientIp, rawFileParser, converterService.convertXml);
-  app.post('/converter', utils.checkClientIp, rawFileParser, converterService.convertJson);
+  app.get('/ConvertService.ashx', checkConvertServiceEnable, utils.checkClientIp, rawFileParser, converterService.convertXml);
+  app.post('/ConvertService.ashx', checkConvertServiceEnable, utils.checkClientIp, rawFileParser, converterService.convertXml);
+  app.post('/converter', checkConvertServiceEnable, utils.checkClientIp, rawFileParser, converterService.convertJson);
 
   app.param('docid', (req, res, next, val) => {
     if (constants.DOC_ID_REGEX.test(val)) {
@@ -284,7 +300,7 @@ docsCoServer.install(server, app, startupError => {
     res.send('User-agent: *\nDisallow: /');
   });
 
-  app.post('/docbuilder', utils.checkClientIp, rawFileParser, (req, res) => {
+  app.post('/docbuilder', checkDocbuilderEnable, utils.checkClientIp, rawFileParser, (req, res) => {
     converterService.builder(req, res);
   });
   // Shared Info router (provides /info.json)
@@ -297,45 +313,6 @@ docsCoServer.install(server, app, startupError => {
 
   app.get('/internal/connections/edit', docsCoServer.getEditorConnectionsCount);
 
-  function checkWopiEnable(req, res, next) {
-    //todo may be move code into wopiClient or wopiClient.discovery...
-    const ctx = new operationContext.Context();
-    ctx.initFromRequest(req);
-    ctx
-      .initTenantCache()
-      .then(() => {
-        const tenWopiEnable = ctx.getCfg('wopi.enable', cfgWopiEnable);
-        if (tenWopiEnable) {
-          next();
-        } else {
-          res.sendStatus(404);
-        }
-      })
-      .catch(err => {
-        ctx.logger.error('checkWopiEnable error:', err);
-        res.sendStatus(404);
-      });
-  }
-  function checkWopiDummyEnable(req, res, next) {
-    //todo may be move code into wopiClient or wopiClient.discovery...
-    const ctx = new operationContext.Context();
-    ctx.initFromRequest(req);
-    ctx
-      .initTenantCache()
-      .then(() => {
-        const tenWopiEnable = ctx.getCfg('wopi.enable', cfgWopiEnable);
-        const tenWopiDummyEnable = ctx.getCfg('wopi.dummy.enable', cfgWopiDummyEnable);
-        if (tenWopiEnable && tenWopiDummyEnable) {
-          next();
-        } else {
-          res.sendStatus(404);
-        }
-      })
-      .catch(err => {
-        ctx.logger.error('checkWopiDummyEnable error:', err);
-        res.sendStatus(404);
-      });
-  }
   //todo dest
   const fileForms = multer({limits: {fieldSize: cfgDownloadMaxBytes}});
   app.get('/hosting/discovery', checkWopiEnable, utils.checkClientIp, wopiClient.discovery);
