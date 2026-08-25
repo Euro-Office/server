@@ -113,10 +113,7 @@ const absentUsers = require('./absentUsers');
 const jwtService = require('./jwtService');
 const {signToken, checkJwt, checkJwtHeader} = jwtService;
 
-const cfgEditorDataStorage = config.get('services.CoAuthoring.server.editorDataStorage');
-const cfgEditorStatStorage = config.get('services.CoAuthoring.server.editorStatStorage');
-const editorDataStorage = require('./' + cfgEditorDataStorage);
-const editorStatStorage = require('./' + (cfgEditorStatStorage || cfgEditorDataStorage));
+const {editorDataStorage, editorStatStorage} = require('./editorDataStorage');
 
 const cfgEditSingleton = config.get('services.CoAuthoring.server.edit_singleton');
 const cfgEditor = config.get('services.CoAuthoring.editor');
