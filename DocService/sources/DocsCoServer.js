@@ -543,7 +543,8 @@ function fillJwtByConnection(ctx, conn) {
     //todo
     //edit.callbackUrl = callbackUrl;
     //edit.lang = conn.lang;
-    //edit.mode = conn.mode;
+    // the mode must come back on reconnect, otherwise the client alone decides it and a viewer returns as an editor
+    edit.mode = conn.mode;
     const user = edit.user;
     user.id = conn.user.idOriginal;
     user.name = conn.user.username;
@@ -2112,7 +2113,13 @@ exports.install = function (server, app, callbackFunction) {
               (conn.isCloseCoAuthoring || (conn.user && conn.user.view)) &&
               ('getLock' == data.type || 'saveChanges' == data.type || 'isSaveLock' == data.type)
             ) {
-              ctx.logger.warn('conn.user.view||isCloseCoAuthoring access deny: type = %s', data.type);
+              ctx.logger.warn(
+                'conn.user.view||isCloseCoAuthoring access deny: type = %s; view = %s; isCloseCoAuthoring = %s; editorType = %s',
+                data.type,
+                conn.user?.view,
+                conn.isCloseCoAuthoring,
+                conn.editorType
+              );
               sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
               conn.disconnect(true);
               return;
@@ -2791,10 +2798,10 @@ exports.install = function (server, app, callbackFunction) {
     return name;
   }
   function isEditMode(permissions, mode) {
-    //like this.api.asc_setViewMode(!this.appOptions.isEdit && !this.appOptions.isRestrictedEdit);
-    //https://github.com/ONLYOFFICE/web-apps/blob/4a7879b4f88f315fe94d9f7d97c0ed8aa9f82221/apps/documenteditor/main/app/controller/Main.js#L1743
-    //todo permissions in embed editor
-    //https://github.com/ONLYOFFICE/web-apps/blob/72b8350c71e7b314b63b8eec675e76156bb4a2e4/apps/documenteditor/forms/app/controller/ApplicationController.js#L627
+    // this is the ceiling of rights taken from the token, not a copy of any client formula
+    // the client may only lower it, by sending mode 'view' or by calling asc_setCanSendChanges, and the server sees only the first
+    // every client condition that allows writing to the server must stay a subset of this
+    //todo the ceiling ignores editorType and fileType, so fillForms and review count even for editors that do not support them
     return (
       (!mode || mode !== 'view') &&
       (!permissions || permissions.edit !== false || permissions.review === true || permissions.comment === true || permissions.fillForms === true)
@@ -3029,7 +3036,7 @@ exports.install = function (server, app, callbackFunction) {
     const tenTokenRequiredParams = ctx.getCfg('services.CoAuthoring.server.tokenRequiredParams', cfgTokenRequiredParams);
 
     //TODO: Do authorization etc. check md5 or query db
-    ctx.logger.debug('auth time: %d', data.time);
+    ctx.logger.debug('auth time: %d; requestedMode = %s; format = %s', data.time, data.mode, data.openCmd?.format);
     if (data.token && data.user) {
       // only taken from a validated token, never from the client message
       delete data.referenceData;
@@ -3193,6 +3200,7 @@ exports.install = function (server, app, callbackFunction) {
       conn.referenceData = data.referenceData;
       conn.fileName = data.fileName;
       conn.permissions = data.permissions;
+      conn.mode = data.mode;
       conn.user = {
         id: curUserId,
         idOriginal: curUserIdOriginal,
