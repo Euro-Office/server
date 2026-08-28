@@ -132,13 +132,14 @@ async function getTemplatesFolderExts(ctx) {
   if (templatesFolderExtsCache === null) {
     const tenNewFileTemplate = ctx.getCfg('services.CoAuthoring.server.newFileTemplate', cfgNewFileTemplate);
     const dirContent = await readdir(`${tenNewFileTemplate}/${constants.TEMPLATES_DEFAULT_LOCALE}/`, {withFileTypes: true});
+    // the seed has a null prototype, so a lookup answers for the folder contents only and never for an inherited member
     templatesFolderExtsCache = dirContent
       .filter(dirObject => dirObject.isFile())
       .reduce((result, item) => {
         const ext = path.extname(item.name).substring(1);
         result[ext] = ext;
         return result;
-      }, {});
+      }, Object.create(null));
   }
   return templatesFolderExtsCache;
 }
@@ -555,49 +556,56 @@ function parsePutFileResponse(ctx, postRes) {
   }
   return body;
 }
+/**
+ * @param {object} ctx
+ * @param {string} lang
+ * @param {string} ui
+ * @param {string} fileType
+ * @returns {Promise<{filePath: string, size: number, templateFileType: string}>}
+ */
+async function getNewFileTemplateMeta(ctx, lang, ui, fileType) {
+  const tenNewFileTemplate = ctx.getCfg('services.CoAuthoring.server.newFileTemplate', cfgNewFileTemplate);
+  if (templatesFolderLocalesCache === null) {
+    const dirContent = await readdir(`${tenNewFileTemplate}/`, {withFileTypes: true});
+    templatesFolderLocalesCache = dirContent.filter(dirObject => dirObject.isDirectory()).map(dirObject => dirObject.name);
+  }
+
+  const localePrefix = lang || ui || 'en';
+  let locale =
+    constants.TEMPLATES_FOLDER_LOCALE_COLLISON_MAP[localePrefix] ?? templatesFolderLocalesCache.find(locale => locale.startsWith(localePrefix));
+  if (locale === undefined) {
+    locale = constants.TEMPLATES_DEFAULT_LOCALE;
+  }
+
+  const templateFileType = newFileTemplateUtils.getNewFileTemplateExt(fileType);
+  // the same test discovery uses to advertise editnew, so a host can only ask for a template we told it exists
+  const templatesFolderExts = await getTemplatesFolderExts(ctx);
+  if (!templatesFolderExts[templateFileType]) {
+    throw new Error(`new file template: "${templateFileType}" is not an advertised template extension`);
+  }
+  const templateRoot = path.resolve(tenNewFileTemplate);
+  const filePath = path.join(templateRoot, locale, `new.${templateFileType}`);
+  // independent of the check above, so a later refactor that widens the accepted file type cannot reach outside the folder
+  if (!filePath.startsWith(templateRoot + path.sep)) {
+    throw new Error(`new file template: "${filePath}" escapes "${templateRoot}"`);
+  }
+  if (!templateFilesSizeCache[filePath]) {
+    templateFilesSizeCache[filePath] = await lstat(filePath);
+  }
+  return {filePath, size: templateFilesSizeCache[filePath].size, templateFileType};
+}
 async function checkAndReplaceEmptyFile(ctx, fileInfo, wopiSrc, access_token, access_token_ttl, lang, ui, fileType) {
   // TODO: throw error if format not supported?
   if (fileInfo.Size === 0 && fileType.length !== 0) {
-    const tenNewFileTemplate = ctx.getCfg('services.CoAuthoring.server.newFileTemplate', cfgNewFileTemplate);
-
     //Create new files using Office for the web
     const wopiParams = getWopiParams(undefined, fileInfo, wopiSrc, access_token, access_token_ttl);
 
-    if (templatesFolderLocalesCache === null) {
-      const dirContent = await readdir(`${tenNewFileTemplate}/`, {withFileTypes: true});
-      templatesFolderLocalesCache = dirContent.filter(dirObject => dirObject.isDirectory()).map(dirObject => dirObject.name);
-    }
-
-    const localePrefix = lang || ui || 'en';
-    let locale =
-      constants.TEMPLATES_FOLDER_LOCALE_COLLISON_MAP[localePrefix] ?? templatesFolderLocalesCache.find(locale => locale.startsWith(localePrefix));
-    if (locale === undefined) {
-      locale = constants.TEMPLATES_DEFAULT_LOCALE;
-    }
-
-    const templateFileType = newFileTemplateUtils.getNewFileTemplateExt(fileType);
-    const filePath = `${tenNewFileTemplate}/${locale}/new.${templateFileType}`;
-    if (!templateFilesSizeCache[filePath]) {
-      templateFilesSizeCache[filePath] = await lstat(filePath);
-    }
-
-    const templateFileInfo = templateFilesSizeCache[filePath];
+    const {filePath, size, templateFileType} = await getNewFileTemplateMeta(ctx, lang, ui, fileType);
     const templateFileStream = createReadStream(filePath);
-    const postRes = await putFile(
-      ctx,
-      wopiParams,
-      undefined,
-      templateFileStream,
-      templateFileInfo.size,
-      fileInfo.UserId,
-      false,
-      false,
-      false,
-      templateFileType
-    );
+    const postRes = await putFile(ctx, wopiParams, undefined, templateFileStream, size, fileInfo.UserId, false, false, false, templateFileType);
     if (postRes) {
       //update Size
-      fileInfo.Size = templateFileInfo.size;
+      fileInfo.Size = size;
       const body = parsePutFileResponse(ctx, postRes);
       //collabora nexcloud connector
       if (body?.LastModifiedTime) {
@@ -1208,6 +1216,7 @@ function dummyOk(req, res) {
 }
 
 exports._checkFileInfoForTesting = checkFileInfo;
+exports._getNewFileTemplateMetaForTesting = getNewFileTemplateMeta;
 exports.discovery = discovery;
 exports.collaboraCapabilities = collaboraCapabilities;
 exports.parseWopiCallback = parseWopiCallback;
