@@ -369,7 +369,7 @@ exports.TEMPLATES_FOLDER_LOCALE_COLLISON_MAP = {
   'zh-TW': 'zh-TW'
 };
 //the signing secret shipped in default.json, publicly known and therefore worthless as a key
-exports.PUBLIC_DEFAULT_SECRET = 'secret';
+exports.PUBLIC_DEFAULT_SECRET = 'developer-only-not-a-real-secret';
 exports.TABLE_RESULT_SCHEMA = [
   'tenant',
   'id',

@@ -101,7 +101,7 @@ describe('aiProxyHandler proxyRequest (matched provider)', () => {
 
   // Stub the per-request context so getCfg returns the test config and tenant init is a no-op.
   function mockContext(cfg) {
-    const base = {aiSettings: {}, 'aiSettings.proxy': '', 'aiSettings.timeout': '5m'};
+    const base = {aiSettings: {}, 'aiSettings.proxy': '', 'aiSettings.timeout': '5m', 'services.CoAuthoring.token.enable.request.outbox': false};
     const merged = {...base, ...cfg};
     jest.spyOn(operationContext.Context.prototype, 'initFromRequest').mockImplementation(() => {});
     jest.spyOn(operationContext.Context.prototype, 'initTenantCache').mockResolvedValue(undefined);
