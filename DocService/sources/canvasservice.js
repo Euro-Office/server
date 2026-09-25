@@ -1799,7 +1799,11 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
     const forceSaveType = forceSave ? forceSave.getType() : commonDefines.c_oAscForceSaveTypes.Command;
     const forceSaveUserId = forceSave ? forceSave.getAuthorUserId() : undefined;
     const forceSaveUserIndex = forceSave ? forceSave.getAuthorUserIndex() : undefined;
-    const callbackUserIndex = forceSaveUserIndex || 0 === forceSaveUserIndex ? forceSaveUserIndex : userLastChangeIndex;
+    const hasForceSaveAuthor = forceSaveUserIndex || 0 === forceSaveUserIndex;
+    const callbackUserIndex = hasForceSaveAuthor ? forceSaveUserIndex : userLastChangeIndex;
+    const exactCallback =
+      hasForceSaveAuthor &&
+      (commonDefines.c_oAscForceSaveTypes.Button === forceSaveType || commonDefines.c_oAscForceSaveTypes.Form === forceSaveType);
     savedClaimId = getSavedClaimId(cmd);
     // One acceptance flag for the whole attempt, kept in step with the command
     // that a retry carries.
@@ -1854,7 +1858,8 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
     }
     if (row) {
       if (row.callback) {
-        uri = sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, callbackUserIndex);
+        //a user-initiated forcesave goes only to its author's callback; timers keep their existing fallback
+        uri = sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, callbackUserIndex, exactCallback);
         wopiParams = wopiClient.parseWopiCallback(ctx, uri, row.callback);
       }
       if (row.baseurl) {
