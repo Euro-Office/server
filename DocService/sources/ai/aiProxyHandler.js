@@ -95,6 +95,39 @@ function handleCorsHeaders(req, res, ctx, handleOptions = true) {
 }
 
 /**
+ * True when the normalized target is the configured base origin+path or strictly under it.
+ * Comparing parsed components blocks userinfo/host tricks (https://api.x.com@evil.com,
+ * https://api.x.com.evil.com), '..' escapes and sibling-prefix borrowing (/v1 vs /v1beta).
+ *
+ * @param {string} baseUrl - Configured provider URL
+ * @param {string} normalizedTarget - Target URL after new URL(...).href normalization
+ * @returns {boolean}
+ */
+function isUnderProviderBase(baseUrl, normalizedTarget) {
+  let base;
+  let target;
+  try {
+    base = new URL(baseUrl);
+    target = new URL(normalizedTarget);
+  } catch (_) {
+    return false;
+  }
+  if (base.origin !== target.origin) {
+    return false;
+  }
+  const basePath = base.pathname;
+  // Root base path means the admin trusts the whole origin.
+  if (basePath === '/') {
+    return true;
+  }
+  if (target.pathname === basePath) {
+    return true;
+  }
+  const boundary = basePath.endsWith('/') ? basePath : basePath + '/';
+  return target.pathname.startsWith(boundary);
+}
+
+/**
  * Detects provider type and generates appropriate authentication headers based on URL patterns
  *
  * @param {operationContext.Context} ctx - Operation context for logging
@@ -156,8 +189,8 @@ async function proxyRequest(req, res) {
     let userName = '';
     let userCustomerId = '';
     const checkJwtRes = await docsCoServer.checkJwtHeader(ctx, req, 'Authorization', 'Bearer ', commonDefines.c_oAscSecretType.Session);
-    if (!checkJwtRes || checkJwtRes.err) {
-      ctx.logger.error('proxyRequest: checkJwtHeader error: %s', checkJwtRes?.err);
+    if (!checkJwtRes || !checkJwtRes.decoded) {
+      ctx.logger.error('proxyRequest: checkJwtHeader error: %s', checkJwtRes?.description);
       res.status(403).json({
         error: {
           message: 'proxyRequest: checkJwtHeader error',
@@ -192,11 +225,13 @@ async function proxyRequest(req, res) {
     const providerHeaders = {};
     let providerMatched = false;
     // Determine which API key to use based on the target URL
-    if (uri) {
+    const normalizedTarget = typeof uri === 'string' && URL.canParse(uri) ? new URL(uri).href : null;
+    if (normalizedTarget) {
       for (const providerName in tenAiApi.providers) {
         const tenProvider = tenAiApi.providers[providerName];
-        if (uri.startsWith(tenProvider.url)) {
+        if (tenProvider?.url && isUnderProviderBase(tenProvider.url, normalizedTarget)) {
           providerMatched = true;
+          uri = normalizedTarget;
 
           // Generate appropriate headers based on provider type
           uri = insertKeyToProvider(ctx, tenProvider.url, tenProvider.key, uri, providerHeaders);
@@ -286,7 +321,9 @@ async function proxyRequest(req, res) {
       requestParams.limit, // Size limit
       requestParams.isInJwtToken, // Filter private requests
       {
-        decompress: false
+        decompress: false,
+        // The provider key is attached to this request; never follow a redirect that would carry it to another host.
+        maxRedirects: 0
       }
     );
 
@@ -370,6 +407,7 @@ async function getPluginSettingsForInterface(ctx) {
 }
 
 module.exports = {
+  isUnderProviderBase,
   proxyRequest,
   getPluginSettings,
   getPluginSettingsForInterface
