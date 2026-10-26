@@ -1708,7 +1708,7 @@ exports.printFile = function (req, res) {
       const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.Session);
       if (checkJwtRes.decoded) {
         const docIdBase = checkJwtRes.decoded.document.key;
-        if (!docId.startsWith(docIdBase)) {
+        if (docId !== docIdBase) {
           ctx.logger.warn('Error printFile jwt: description = %s', 'access deny');
           res.sendStatus(403);
           return;
