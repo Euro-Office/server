@@ -51,7 +51,12 @@ const HEALTH_CHECK_KEY_MAX = 10000;
 
 function getStoragePath(ctx, strPath, opt_specialDir) {
   opt_specialDir = opt_specialDir || cfgCacheStorage.cacheFolderName;
-  return opt_specialDir + '/' + tenantManager.getTenantPathPrefix(ctx) + strPath.replace(/\\/g, '/');
+  const relPath = strPath.replace(/\\/g, '/');
+  // strPath carries request-derived ids and file names; a '..' segment would leave the tenant's folder
+  if (relPath.split('/').includes('..')) {
+    throw new Error(`getStoragePath: '..' segment in storage path: ${strPath}`);
+  }
+  return opt_specialDir + '/' + tenantManager.getTenantPathPrefix(ctx) + relPath;
 }
 function getStorage(storageCfg) {
   switch (storageCfg.name) {
