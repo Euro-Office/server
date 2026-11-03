@@ -100,7 +100,7 @@ function handleCorsHeaders(req, res, ctx, handleOptions = true) {
  * https://api.x.com.evil.com), '..' escapes and sibling-prefix borrowing (/v1 vs /v1beta).
  *
  * @param {string} baseUrl - Configured provider URL
- * @param {string} normalizedTarget - Target URL after new URL(...).href normalization
+ * @param {string} normalizedTarget - Target URL as returned by resolveRequestTarget
  * @returns {boolean}
  */
 function isUnderProviderBase(baseUrl, normalizedTarget) {
@@ -120,11 +120,40 @@ function isUnderProviderBase(baseUrl, normalizedTarget) {
   if (basePath === '/') {
     return true;
   }
+  // Encoded slash, backslash or dot survive URL normalization but a provider or gateway may decode them
+  // and route outside the base path, so they are refused below a path-scoped base.
+  if (/%2f|%5c|%2e/i.test(target.pathname)) {
+    return false;
+  }
   if (target.pathname === basePath) {
     return true;
   }
   const boundary = basePath.endsWith('/') ? basePath : basePath + '/';
   return target.pathname.startsWith(boundary);
+}
+
+/**
+ * Turns the caller's target into the exact string utils.httpRequest will send.
+ * httpRequest normalizes the URL again (utils.normalizeRequestUri) before axios parses it, so the
+ * provider check has to run on that form. A target that would still change on httpRequest's own pass is refused.
+ *
+ * @param {unknown} target - body.target from the client
+ * @returns {string|null} URL to check and fetch, or null when it is not usable
+ */
+function resolveRequestTarget(target) {
+  if (typeof target !== 'string' || !URL.canParse(target)) {
+    return null;
+  }
+  let requestUri;
+  try {
+    requestUri = utils.normalizeRequestUri(new URL(target).href);
+  } catch (_) {
+    return null;
+  }
+  if (!URL.canParse(requestUri) || utils.normalizeRequestUri(requestUri) !== requestUri) {
+    return null;
+  }
+  return requestUri;
 }
 
 /**
@@ -225,13 +254,14 @@ async function proxyRequest(req, res) {
     const providerHeaders = {};
     let providerMatched = false;
     // Determine which API key to use based on the target URL
-    const normalizedTarget = typeof uri === 'string' && URL.canParse(uri) ? new URL(uri).href : null;
-    if (normalizedTarget) {
+    // The provider check and the request below use this same string.
+    const requestTarget = resolveRequestTarget(uri);
+    if (requestTarget) {
       for (const providerName in tenAiApi.providers) {
         const tenProvider = tenAiApi.providers[providerName];
-        if (tenProvider?.url && isUnderProviderBase(tenProvider.url, normalizedTarget)) {
+        if (tenProvider?.url && isUnderProviderBase(tenProvider.url, requestTarget)) {
           providerMatched = true;
-          uri = normalizedTarget;
+          uri = requestTarget;
 
           // Generate appropriate headers based on provider type
           uri = insertKeyToProvider(ctx, tenProvider.url, tenProvider.key, uri, providerHeaders);
@@ -415,6 +445,7 @@ async function getPluginSettingsForInterface(ctx) {
 
 module.exports = {
   isUnderProviderBase,
+  resolveRequestTarget,
   proxyRequest,
   getPluginSettings,
   getPluginSettingsForInterface

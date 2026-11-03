@@ -342,12 +342,21 @@ function changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, htt
  * @param {boolean} opt_returnStream - Optional flag to return stream.
  * @returns {Promise<{response: axios.AxiosResponse, sha256: string|null, body: Buffer|null, stream: NodeJS.ReadableStream|null}>} - A promise that resolves to object containing response, sha256 hash, and body (null if opt_streamWriter is provided).
  */
+/**
+ * Normalizes a URL the way every outgoing request helper here does before handing it to axios.
+ * Callers that validate a URL before a request should validate this result, so the check and the fetch see the same string.
+ * @param {string} uri - The URL to normalize.
+ * @returns {string} The normalized URL.
+ */
+function normalizeRequestUri(uri) {
+  return URI.serialize(URI.parse(uri));
+}
 async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorization, opt_filterPrivate, opt_headers, opt_returnStream) {
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
   const tenTokenOutboxHeader = ctx.getCfg('services.CoAuthoring.token.outbox.header', cfgTokenOutboxHeader);
   const tenTokenOutboxPrefix = ctx.getCfg('services.CoAuthoring.token.outbox.prefix', cfgTokenOutboxPrefix);
   const sizeLimit = optLimit || Number.MAX_VALUE;
-  uri = URI.serialize(URI.parse(uri));
+  uri = normalizeRequestUri(uri);
   const options = config.util.cloneDeep(tenTenantRequestDefaults);
 
   //baseRequest creates new agent(win-ca injects in globalAgent)
@@ -426,7 +435,7 @@ async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSi
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
   const tenTokenOutboxHeader = ctx.getCfg('services.CoAuthoring.token.outbox.header', cfgTokenOutboxHeader);
   const tenTokenOutboxPrefix = ctx.getCfg('services.CoAuthoring.token.outbox.prefix', cfgTokenOutboxPrefix);
-  uri = URI.serialize(URI.parse(uri));
+  uri = normalizeRequestUri(uri);
   const options = config.util.cloneDeep(tenTenantRequestDefaults);
 
   const httpsAgentOptions = {...https.globalAgent.options, ...options};
@@ -519,7 +528,7 @@ async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSi
  */
 async function httpRequest(ctx, method, uri, opt_headers, opt_body, opt_timeout, opt_limit, opt_filterPrivate, opt_axiosConfig = {}) {
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
-  uri = URI.serialize(URI.parse(uri));
+  uri = normalizeRequestUri(uri);
   const options = config.util.cloneDeep(tenTenantRequestDefaults);
 
   const httpsAgentOptions = {...https.globalAgent.options, ...options};
@@ -589,6 +598,7 @@ async function httpRequest(ctx, method, uri, opt_headers, opt_body, opt_timeout,
 
 exports.axios = axios;
 exports.httpRequest = httpRequest;
+exports.normalizeRequestUri = normalizeRequestUri;
 exports.postRequestPromise = postRequestPromise;
 exports.downloadUrlPromise = downloadUrlPromise;
 exports.mapAscServerErrorToOldError = function (error) {
