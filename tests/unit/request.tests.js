@@ -773,6 +773,34 @@ describe('HTTP Request Unit Tests', () => {
     expect(JSON.parse(result.body.toString())).toEqual({success: true});
   });
 
+  test.concurrent.each([
+    // Allowed origin as userinfo in front of another host
+    [`http://localhost:${PORT}@127.0.0.1:${PORT}/api/data`],
+    // Allowed origin as prefix of a longer port
+    [`${BASE_URL}0/api/data`]
+  ])('blocks %s that only starts with an allowlist entry', async uri => {
+    const mockCtx = createMockContext({
+      'externalRequest.action': {
+        allow: false, // Block external requests by default
+        blockPrivateIP: false,
+        proxyUrl: '',
+        proxyUser: {
+          username: '',
+          password: ''
+        },
+        proxyHeaders: {}
+      },
+      'externalRequest.directIfIn': {
+        allowList: [`${BASE_URL}`],
+        jwtToken: false
+      }
+    });
+
+    await expect(
+      utils.downloadUrlPromise(mockCtx, uri, {wholeCycle: '5s', connectionAndInactivity: '3s'}, 1024 * 1024, null, false, null, null)
+    ).rejects.toThrow('Block external request. See externalRequest config options');
+  });
+
   test.concurrent('allows request when URL is in JWT token', async () => {
     const mockCtx = createMockContext({
       'externalRequest.action': {

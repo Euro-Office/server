@@ -270,14 +270,91 @@ function getContentDisposition(opt_filename, opt_useragent, opt_type) {
 }
 exports.getContentDisposition = getContentDisposition;
 
+const DIRECT_REQUEST_PROTOCOLS = ['http:', 'https:'];
+// Encoded dot, slash or backslash survive URL parsing, but a server or gateway that decodes them
+// may route the request outside the allowed path.
+const ENCODED_PATH_SEPARATOR = /%2e|%2f|%5c/i;
+
+/**
+ * Parses an externalRequest.directIfIn.allowList entry.
+ * An entry must be an absolute http(s) URL. Its origin (scheme, host, port) and path are used.
+ * Entries without a scheme (e.g. "nc.example.com"), with another scheme, with userinfo,
+ * a query or a fragment are invalid and match nothing.
+ * @param {string} allowEntry - The allowList entry.
+ * @returns {URL|null} The parsed entry, or null when it is invalid.
+ */
+function parseAllowListEntry(allowEntry) {
+  if (typeof allowEntry !== 'string') {
+    return null;
+  }
+  let entry;
+  try {
+    entry = new URL(allowEntry);
+  } catch (_) {
+    return null;
+  }
+  if (!DIRECT_REQUEST_PROTOCOLS.includes(entry.protocol) || entry.username || entry.password || entry.search || entry.hash) {
+    return null;
+  }
+  return entry;
+}
+
+/**
+ * Checks whether uri is covered by an allowList entry.
+ * Compares the parsed origin exactly and the path on segment boundaries instead of raw string prefixes,
+ * so "https://nc.example.com@169.254.169.254/", "https://nc.example.com.attacker.net/" or
+ * "https://nc.example.com:4431/" do not match the entry "https://nc.example.com".
+ * uri is parsed with WHATWG URL, the same parser axios uses for the request.
+ * @param {string} uri - The request URL.
+ * @param {string} allowEntry - The allowList entry.
+ * @returns {boolean}
+ */
+function isUrlInAllowList(uri, allowEntry) {
+  const entry = parseAllowListEntry(allowEntry);
+  if (!entry) {
+    return false;
+  }
+  let target;
+  try {
+    target = new URL(uri);
+  } catch (_) {
+    return false;
+  }
+  if (!DIRECT_REQUEST_PROTOCOLS.includes(target.protocol) || target.username || target.password) {
+    return false;
+  }
+  if (target.origin !== entry.origin) {
+    return false;
+  }
+  const entryPath = entry.pathname;
+  // Root path means the whole origin is allowed.
+  if (entryPath === '/') {
+    return true;
+  }
+  if (ENCODED_PATH_SEPARATOR.test(target.pathname)) {
+    return false;
+  }
+  if (target.pathname === entryPath) {
+    return true;
+  }
+  const boundary = entryPath.endsWith('/') ? entryPath : entryPath + '/';
+  return target.pathname.startsWith(boundary);
+}
+exports.isUrlInAllowList = isUrlInAllowList;
+
 function isAllowDirectRequest(ctx, uri, isInJwtToken) {
   let res = false;
   const tenExternalRequestDirectIfIn = ctx.getCfg('externalRequest.directIfIn', cfgExternalRequestDirectIfIn);
   const allowList = tenExternalRequestDirectIfIn.allowList;
   if (allowList.length > 0) {
-    const allowIndex = allowList.findIndex(allowPrefix => {
-      return uri.startsWith(allowPrefix);
-    }, uri);
+    const invalidEntries = allowList.filter(allowEntry => !parseAllowListEntry(allowEntry));
+    if (invalidEntries.length > 0) {
+      ctx.logger.warn(
+        'isAllowDirectRequest ignores externalRequest.directIfIn.allowList entries that are not absolute http(s) URLs without userinfo, query or fragment: %j',
+        invalidEntries
+      );
+    }
+    const allowIndex = allowList.findIndex(allowEntry => isUrlInAllowList(uri, allowEntry));
     res = -1 !== allowIndex;
     ctx.logger.debug('isAllowDirectRequest check allow list res=%s', res);
   } else if (tenExternalRequestDirectIfIn.jwtToken) {
@@ -286,6 +363,7 @@ function isAllowDirectRequest(ctx, uri, isInJwtToken) {
   }
   return res;
 }
+exports.isAllowDirectRequest = isAllowDirectRequest;
 // an ipv4-mapped ipv6 address is the same host as its ipv4 form, so callers compare and classify the ipv4 one
 function classifyAddress(address) {
   if (!ipaddr.isValid(address)) {
