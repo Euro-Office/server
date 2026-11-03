@@ -1,6 +1,6 @@
 const {describe, test, expect} = require('@jest/globals');
 
-const {isUnderProviderBase} = require('../../DocService/sources/ai/aiProxyHandler');
+const {isUnderProviderBase, resolveRequestTarget} = require('../../DocService/sources/ai/aiProxyHandler');
 
 const norm = url => new URL(url).href;
 
@@ -18,7 +18,11 @@ describe('ai-proxy provider matching', () => {
     [withPath, 'https://api.openai.com/v1/chat', true],
     [withPath, 'https://api.openai.com/v1beta/models', false],
     [withPath, 'https://api.openai.com/v1/../admin', false],
-    [withPath, 'https://api.openai.com/other', false]
+    [withPath, 'https://api.openai.com/other', false],
+    [withPath, 'https://api.openai.com/v1/..%2fadmin', false],
+    [withPath, 'https://api.openai.com/v1/..%5Cadmin', false],
+    [withPath, 'https://api.openai.com/v1/%2e%2e%2fadmin', false],
+    [noPath, 'https://api.openai.com/v1/..%2fadmin', true]
   ])('base %s target %s -> %s', (base, target, expected) => {
     expect(isUnderProviderBase(base, norm(target))).toBe(expected);
   });
@@ -26,5 +30,20 @@ describe('ai-proxy provider matching', () => {
   test('invalid urls do not match', () => {
     expect(isUnderProviderBase('not a url', 'https://api.openai.com/')).toBe(false);
     expect(isUnderProviderBase(noPath, 'not a url')).toBe(false);
+  });
+});
+
+describe('ai-proxy request target', () => {
+  test.each([
+    ['https://api.openai.com/v1/chat', 'https://api.openai.com/v1/chat'],
+    ['https://API.openai.com:443/v1\\chat', 'https://api.openai.com/v1/chat'],
+    ['https://api.openai.com/v1/\t../admin', 'https://api.openai.com/admin'],
+    ['https://api.openai.com/v1/%2e%2e/admin', 'https://api.openai.com/admin']
+  ])('%s resolves to %s', (target, expected) => {
+    expect(resolveRequestTarget(target)).toBe(expected);
+  });
+
+  test.each([undefined, null, 42, {}, '', 'not a url', '/relative/path'])('%p is not usable', target => {
+    expect(resolveRequestTarget(target)).toBeNull();
   });
 });
