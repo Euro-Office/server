@@ -104,3 +104,133 @@ describe('getBaseUrlByRequest', () => {
     expect(utils.getBaseUrlByRequest(ctx, req)).toBe('http://docs.example.com');
   });
 });
+
+describe('isUrlInAllowList', () => {
+  test.each([
+    // Exact origin
+    ['https://nc.example.com', 'https://nc.example.com/index.php/f.docx'],
+    ['https://nc.example.com/', 'https://nc.example.com/f.docx'],
+    // Host case and default port are normalized on both sides
+    ['https://NC.example.com:443', 'https://nc.example.com/f.docx'],
+    ['https://nc.example.com', 'https://nc.example.com:443/f.docx'],
+    ['http://nc.example.com:8080', 'http://nc.example.com:8080/f.docx'],
+    ['http://[::1]:8080', 'http://[::1]:8080/f.docx'],
+    // Path prefix on a segment boundary
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps'],
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/f.docx?x=1'],
+    ['https://nc.example.com/apps/', 'https://nc.example.com/apps/sub/f.docx'],
+    // Encoded characters elsewhere are fine when the whole origin is allowed
+    ['https://nc.example.com', 'https://nc.example.com/a%2fb/f.docx']
+  ])('allows %s -> %s', (allowEntry, url) => {
+    expect(utils.isUrlInAllowList(url, allowEntry)).toBe(true);
+  });
+
+  test.each([
+    // Allowed host as userinfo, real host is 169.254.169.254
+    ['https://nc.example.com', 'https://nc.example.com@169.254.169.254/'],
+    ['https://nc.example.com', 'https://nc.example.com:443@169.254.169.254/'],
+    // Userinfo on the allowed host itself
+    ['https://nc.example.com', 'https://user:pass@nc.example.com/'],
+    // Allowed host as prefix of an attacker domain
+    ['https://nc.example.com', 'https://nc.example.com.attacker.net/'],
+    ['https://nc.example.com', 'https://nc.example.comattacker.net/'],
+    // Subdomain of the allowed host, and the other way round
+    ['https://nc.example.com', 'https://sub.nc.example.com/'],
+    ['https://example.com', 'https://nc.example.com/'],
+    // Port mismatch, including a port that has the allowed port as prefix
+    ['http://nc.example.com:4668', 'http://nc.example.com:46681/'],
+    ['http://nc.example.com:4668', 'http://nc.example.com/'],
+    ['https://nc.example.com', 'https://nc.example.com:8443/'],
+    // Scheme mismatch
+    ['https://nc.example.com', 'http://nc.example.com/'],
+    ['http://nc.example.com', 'https://nc.example.com/'],
+    // Allowed path as prefix of another path segment
+    ['https://nc.example.com/apps', 'https://nc.example.com/appsevil'],
+    ['https://nc.example.com/apps/', 'https://nc.example.com/apps'],
+    // Path traversal out of the allowed path
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/../admin'],
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/%2e%2e/admin'],
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/%2E%2E/admin'],
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/.%2e/admin'],
+    // Encoded slash or backslash that a gateway may decode
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/..%2fadmin'],
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps%2f..%2fadmin'],
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/..%5cadmin'],
+    // Raw backslash is a path separator for http(s)
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps\\..\\admin'],
+    // Entry without scheme is invalid and matches nothing
+    ['nc.example.com', 'https://nc.example.com/'],
+    ['nc.example.com:443', 'https://nc.example.com/'],
+    ['//nc.example.com', 'https://nc.example.com/'],
+    // Scheme-only prefix entries matched every URL before, now they match nothing
+    ['https://', 'https://nc.example.com/'],
+    ['http', 'http://nc.example.com/'],
+    // Entry with userinfo, query or fragment is invalid
+    ['https://user@nc.example.com', 'https://user@nc.example.com/'],
+    ['https://nc.example.com/?a=1', 'https://nc.example.com/?a=1'],
+    ['https://nc.example.com/#x', 'https://nc.example.com/'],
+    // Non-http(s) schemes
+    ['file:///etc', 'file:///etc/passwd'],
+    ['https://nc.example.com', 'ftp://nc.example.com/'],
+    // Unparsable or missing values
+    ['https://nc.example.com', 'not a url'],
+    ['https://nc.example.com', undefined],
+    [undefined, 'https://nc.example.com/'],
+    [null, 'https://nc.example.com/']
+  ])('blocks %s -> %s', (allowEntry, url) => {
+    expect(utils.isUrlInAllowList(url, allowEntry)).toBe(false);
+  });
+});
+
+describe('isAllowDirectRequest', () => {
+  function createDirectIfInContext(directIfIn) {
+    const warnings = [];
+    const mockCtx = {
+      getCfg(key, defaultValue) {
+        return key === 'externalRequest.directIfIn' ? directIfIn : defaultValue;
+      },
+      logger: {
+        debug() {},
+        warn(...args) {
+          warnings.push(args);
+        }
+      }
+    };
+    return {mockCtx, warnings};
+  }
+
+  test('matches any valid entry of the allowList', () => {
+    const {mockCtx, warnings} = createDirectIfInContext({
+      allowList: ['https://other.example.com', 'https://nc.example.com/apps'],
+      jwtToken: false
+    });
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://nc.example.com/apps/f.docx', false)).toBe(true);
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://nc.example.com@169.254.169.254/', false)).toBe(false);
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://nc.example.com.attacker.net/apps/f.docx', false)).toBe(false);
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://other.example.com@169.254.169.254/', false)).toBe(false);
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://other.example.com.attacker.net/', false)).toBe(false);
+    expect(warnings).toHaveLength(0);
+  });
+
+  test('ignores entries without scheme and warns about them', () => {
+    const {mockCtx, warnings} = createDirectIfInContext({
+      allowList: ['nc.example.com', 'https://other.example.com'],
+      jwtToken: false
+    });
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://nc.example.com/f.docx', false)).toBe(false);
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://other.example.com/f.docx', false)).toBe(true);
+    expect(warnings.length).toBeGreaterThan(0);
+    expect(warnings[0][1]).toEqual(['nc.example.com']);
+  });
+
+  test('a non-empty allowList takes precedence over jwtToken', () => {
+    const {mockCtx} = createDirectIfInContext({allowList: ['https://nc.example.com'], jwtToken: true});
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://evil.example.com/', true)).toBe(false);
+  });
+
+  test('falls back to the jwtToken flag when the allowList is empty', () => {
+    const {mockCtx} = createDirectIfInContext({allowList: [], jwtToken: true});
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://evil.example.com/', true)).toBe(true);
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://evil.example.com/', false)).toBe(false);
+  });
+});
