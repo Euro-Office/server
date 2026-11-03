@@ -1707,8 +1707,9 @@ exports.printFile = function (req, res) {
 
       const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.Session);
       if (checkJwtRes.decoded) {
-        const docIdBase = checkJwtRes.decoded.document.key;
-        if (docId !== docIdBase) {
+        // a session token without document.key grants nothing; it must name exactly this docId
+        const docIdBase = checkJwtRes.decoded.document?.key;
+        if (typeof docIdBase !== 'string' || docId !== docIdBase) {
           ctx.logger.warn('Error printFile jwt: description = %s', 'access deny');
           res.sendStatus(403);
           return;
@@ -1832,16 +1833,18 @@ exports.downloadFile = function (req, res) {
         const fileTemplatePath = pathModule.join(tenNewFileTemplate, locale, 'new.' + fromTemplate);
         res.sendFile(pathModule.resolve(fileTemplatePath));
       } else {
-        if (utils.canIncludeOutboxAuthorization(ctx, url)) {
-          const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-          authorization = utils.fillJwtForRequest(ctx, {url}, secret, false);
-        }
         const urlParsed = urlModule.parse(url);
         const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
         if (0 !== filterStatus) {
           ctx.logger.warn('Error downloadFile checkIpFilter error: url = %s', url);
           res.sendStatus(filterStatus);
           return;
+        }
+        // Our outbox credential is only attached to a url that came from a verified token
+        // and only after the host passed the filter, so a caller-supplied url never gets a signed token.
+        if (isInJwtToken && utils.canIncludeOutboxAuthorization(ctx, url)) {
+          const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
+          authorization = utils.fillJwtForRequest(ctx, {url}, secret, false);
         }
 
         if (req.get('Range')) {
