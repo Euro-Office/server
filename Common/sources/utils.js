@@ -330,6 +330,15 @@ function changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, htt
     httpsAgentOptions.keepAlive = !!options.forever;
   }
 }
+/**
+ * Normalizes a URL the way every outgoing request helper here does before handing it to axios.
+ * Callers that validate a URL before a request should validate this result, so the check and the fetch see the same string.
+ * @param {string} uri - The URL to normalize.
+ * @returns {string} The normalized URL.
+ */
+function normalizeRequestUri(uri) {
+  return URI.serialize(URI.parse(uri));
+}
 /*
  * Download a URL and return the response.
  * @param {operationContext.Context} ctx - The operation context.
@@ -342,15 +351,6 @@ function changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, htt
  * @param {boolean} opt_returnStream - Optional flag to return stream.
  * @returns {Promise<{response: axios.AxiosResponse, sha256: string|null, body: Buffer|null, stream: NodeJS.ReadableStream|null}>} - A promise that resolves to object containing response, sha256 hash, and body (null if opt_streamWriter is provided).
  */
-/**
- * Normalizes a URL the way every outgoing request helper here does before handing it to axios.
- * Callers that validate a URL before a request should validate this result, so the check and the fetch see the same string.
- * @param {string} uri - The URL to normalize.
- * @returns {string} The normalized URL.
- */
-function normalizeRequestUri(uri) {
-  return URI.serialize(URI.parse(uri));
-}
 async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorization, opt_filterPrivate, opt_headers, opt_returnStream) {
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
   const tenTokenOutboxHeader = ctx.getCfg('services.CoAuthoring.token.outbox.header', cfgTokenOutboxHeader);
