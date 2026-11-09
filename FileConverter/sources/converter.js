@@ -1396,3 +1396,5 @@ function run() {
   });
 }
 exports.run = run;
+//for tests
+exports.spawnProcess = spawnProcess;
