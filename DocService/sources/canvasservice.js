@@ -401,6 +401,10 @@ function* saveParts(ctx, cmd, filename) {
     const saveIndex = parseInt(cmd.getSaveIndex()) || 1; //prevent path traversal
     filename = pathModule.basename(filename, ext) + saveIndex + ext;
   }
+  //the name contains the client's format; storage treats '\\' like '/', so neither may appear
+  if (/[/\\]/.test(filename)) {
+    throw new Error(`saveParts: unexpected file name: ${filename}`);
+  }
   if ((SAVE_TYPE_PART_START === saveType || SAVE_TYPE_COMPLETE_ALL === saveType) && !cmd.getSaveKey()) {
     yield* addRandomKeyTaskCmd(ctx, cmd);
   }
