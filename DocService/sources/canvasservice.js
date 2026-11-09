@@ -89,6 +89,8 @@ const cfgNewFileTemplate = config.get('services.CoAuthoring.server.newFileTempla
 const SAVE_TYPE_PART_START = 0;
 const SAVE_TYPE_COMPLETE = 2;
 const SAVE_TYPE_COMPLETE_ALL = 3;
+//shape of the key addRandomKeyTaskCmd hands out: '_' + number
+const SAVE_KEY_REGEX = /^_\d+$/;
 
 const clientStatsD = statsDClient.getClient();
 const redisKeyShutdown = cfgRedisPrefix + constants.REDIS_KEY_SHUTDOWN;
@@ -423,6 +425,11 @@ function changeFormatByOrigin(ctx, row, format) {
 function* saveParts(ctx, cmd, filename) {
   let result = false;
   const saveType = cmd.getSaveType();
+  const saveKey = cmd.getSaveKey();
+  //the client only echoes a key issued by addRandomKeyTaskCmd; anything else would choose where the part is written
+  if (saveKey && !('string' === typeof saveKey && SAVE_KEY_REGEX.test(saveKey))) {
+    throw new Error(`saveParts: unexpected savekey: ${saveKey}`);
+  }
   if (SAVE_TYPE_COMPLETE_ALL !== saveType) {
     const ext = pathModule.extname(filename);
     const saveIndex = parseInt(cmd.getSaveIndex()) || 1; //prevent path traversal
