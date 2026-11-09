@@ -17,6 +17,7 @@ const SESSION_SECRET = 'session-secret-for-tests';
 const DOC_ID = '26445993';
 const ISSUED_KEY = '_4242';
 
+let baseDir; // a few levels above the storage folder, so writes that leave it are still seen
 let storageRoot;
 let docDir;
 
@@ -49,12 +50,18 @@ async function downloadAs(cmd, body) {
   return {status: res.sendStatus.mock.calls[0]?.[0] ?? 200, data: sent ? JSON.parse(sent[0]).data : undefined};
 }
 
+// files under baseDir, relative to the storage folder ('../..' for anything written outside it)
 function listFiles() {
-  return fs.readdirSync(storageRoot, {recursive: true}).filter(name => fs.statSync(path.join(storageRoot, name)).isFile());
+  return fs
+    .readdirSync(baseDir, {recursive: true})
+    .map(name => path.join(baseDir, name))
+    .filter(name => fs.statSync(name).isFile())
+    .map(name => path.relative(storageRoot, name));
 }
 
 beforeEach(() => {
-  storageRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'downloadas-'));
+  baseDir = fs.mkdtempSync(path.join(os.tmpdir(), 'downloadas-'));
+  storageRoot = path.join(baseDir, 'a', 'b', 'storage');
   docDir = path.join(storageRoot, 'data', DOC_ID);
   fs.mkdirSync(docDir, {recursive: true});
   fs.writeFileSync(path.join(docDir, 'Editor.bin'), 'ORIGINAL');
@@ -81,7 +88,7 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.restoreAllMocks();
-  fs.rmSync(storageRoot, {recursive: true, force: true});
+  fs.rmSync(baseDir, {recursive: true, force: true});
 });
 
 describe('downloadAs save parts', () => {
@@ -115,6 +122,19 @@ describe('downloadAs save parts', () => {
     expect(res.status).toBe(400);
     expect(listFiles()).toEqual([path.join('data', DOC_ID, 'Editor.bin')]);
     expect(fs.readFileSync(path.join(docDir, 'Editor.bin'), 'utf8')).toBe('ORIGINAL');
+    expect(docsCoServer.addTask).not.toHaveBeenCalled();
+  });
+
+  test.each([
+    ['x/../../../../../escape/evil.txt', 3, undefined],
+    ['x\\..\\..\\..\\..\\..\\escape\\evil.txt', 3, undefined],
+    ['x/../../../../../escape/evil.txt', 3, ISSUED_KEY],
+    ['x\\..\\..\\..\\..\\..\\escape\\evil.txt', 2, ISSUED_KEY],
+    ['bin/sub', 3, undefined]
+  ])('rejects format %j (savetype %d, savekey %j) without writing', async (format, savetype, savekey) => {
+    const res = await downloadAs({c: 'save', savetype, saveindex: 1, format, savekey}, 'TAMPERED');
+    expect(res.status).toBe(400);
+    expect(listFiles()).toEqual([path.join('data', DOC_ID, 'Editor.bin')]);
     expect(docsCoServer.addTask).not.toHaveBeenCalled();
   });
 
