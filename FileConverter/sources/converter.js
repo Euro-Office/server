@@ -1471,3 +1471,5 @@ function run() {
 }
 exports.run = run;
 exports.ExecuteTask = ExecuteTask;
+//for tests
+exports.spawnProcess = spawnProcess;
