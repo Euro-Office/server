@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Euro-Office contributors
+// SPDX-License-Identifier: AGPL-3.0-only
+
 const {describe, test, expect} = require('@jest/globals');
 
 const {isUnderProviderBase, resolveRequestTarget} = require('../../DocService/sources/ai/aiProxyHandler');
