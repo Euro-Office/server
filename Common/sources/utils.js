@@ -342,18 +342,41 @@ function isUrlInAllowList(uri, allowEntry) {
 }
 exports.isUrlInAllowList = isUrlInAllowList;
 
+// allowList arrays already checked for invalid entries. getCfg returns the cached config object,
+// so the check and its warning run once per config load instead of on every request.
+const checkedAllowLists = new WeakSet();
+
+/**
+ * Logs once per allowList array which entries are invalid and match nothing.
+ * Only the indexes are logged, since an entry may contain credentials.
+ * @param {operationContext.Context} ctx - The operation context.
+ * @param {Array} allowList - externalRequest.directIfIn.allowList.
+ */
+function warnInvalidAllowListEntries(ctx, allowList) {
+  if (checkedAllowLists.has(allowList)) {
+    return;
+  }
+  checkedAllowLists.add(allowList);
+  const invalidIndexes = [];
+  allowList.forEach((allowEntry, index) => {
+    if (!parseAllowListEntry(allowEntry)) {
+      invalidIndexes.push(index);
+    }
+  });
+  if (invalidIndexes.length > 0) {
+    ctx.logger.warn(
+      'isAllowDirectRequest ignores externalRequest.directIfIn.allowList entries at indexes %j: they are not absolute http(s) URLs without userinfo, query or fragment',
+      invalidIndexes
+    );
+  }
+}
+
 function isAllowDirectRequest(ctx, uri, isInJwtToken) {
   let res = false;
   const tenExternalRequestDirectIfIn = ctx.getCfg('externalRequest.directIfIn', cfgExternalRequestDirectIfIn);
   const allowList = tenExternalRequestDirectIfIn.allowList;
   if (allowList.length > 0) {
-    const invalidEntries = allowList.filter(allowEntry => !parseAllowListEntry(allowEntry));
-    if (invalidEntries.length > 0) {
-      ctx.logger.warn(
-        'isAllowDirectRequest ignores externalRequest.directIfIn.allowList entries that are not absolute http(s) URLs without userinfo, query or fragment: %j',
-        invalidEntries
-      );
-    }
+    warnInvalidAllowListEntries(ctx, allowList);
     const allowIndex = allowList.findIndex(allowEntry => isUrlInAllowList(uri, allowEntry));
     res = -1 !== allowIndex;
     ctx.logger.debug('isAllowDirectRequest check allow list res=%s', res);
