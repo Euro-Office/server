@@ -184,6 +184,26 @@ describe('isUrlInAllowList', () => {
   });
 });
 
+describe('isUrlUnderBase', () => {
+  test.each([
+    ['https://api.example.com/v1/chat', 'https://api.example.com', true],
+    ['https://api.example.com/v1/chat', new URL('https://api.example.com/v1'), true],
+    ['https://api.example.com/v1beta/models', 'https://api.example.com/v1', false],
+    ['https://api.example.com/v1/..%2fadmin', 'https://api.example.com/v1', false],
+    ['https://api.example.com@169.254.169.254/', 'https://api.example.com', false],
+    ['https://user:pass@api.example.com/', 'https://api.example.com', false],
+    // base is only parsed; callers validate their own config
+    ['https://api.example.com/v1/chat', 'https://api.example.com/v1?ignored=1', true],
+    ['ftp://api.example.com/', 'ftp://api.example.com', false],
+    ['https://api.example.com/', 'not a url', false],
+    ['not a url', 'https://api.example.com', false],
+    [undefined, 'https://api.example.com', false],
+    ['https://api.example.com/', undefined, false]
+  ])('%s under %s -> %s', (target, base, expected) => {
+    expect(utils.isUrlUnderBase(target, base)).toBe(expected);
+  });
+});
+
 describe('isAllowDirectRequest', () => {
   function createDirectIfInContext(directIfIn) {
     const warnings = [];
