@@ -435,6 +435,26 @@ function addExternalRequestOptions(ctx, uri, isInJwtToken, options, httpAgentOpt
   const tenRequestFilteringAgent = ctx.getCfg('services.CoAuthoring.request-filtering-agent', cfgRequesFilteringAgent);
   if (isAllowDirectRequest(ctx, uri, isInJwtToken)) {
     res = true;
+    // A direct request uses plain agents, which follow-redirects reuses for every hop.
+    // Check each redirect target again and apply the externalRequest.action rules to hops outside the allow list.
+    options.beforeRedirect = redirectOptions => {
+      if (isAllowDirectRequest(ctx, redirectOptions.href, isInJwtToken)) {
+        return;
+      }
+      if (!tenExternalRequestAction.allow) {
+        throw new Error('Block external request. See externalRequest config options');
+      }
+      if (tenExternalRequestAction.proxyUrl) {
+        // The proxy is configured per request by axios and cannot be added to a hop of a direct request.
+        throw new Error('Block redirect of a direct request to a URL that needs the proxy. See externalRequest config options');
+      }
+      if (tenExternalRequestAction.blockPrivateIP) {
+        redirectOptions.agents = {
+          http: new RequestFilteringHttpAgent({...httpAgentOptions, ...tenRequestFilteringAgent}),
+          https: new RequestFilteringHttpsAgent({...httpsAgentOptions, ...tenRequestFilteringAgent})
+        };
+      }
+    };
   } else if (tenExternalRequestAction.allow) {
     res = true;
     if (tenExternalRequestAction.blockPrivateIP) {
