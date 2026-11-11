@@ -271,16 +271,18 @@ function getContentDisposition(opt_filename, opt_useragent, opt_type) {
 exports.getContentDisposition = getContentDisposition;
 
 const HTTP_PROTOCOLS = ['http:', 'https:'];
-// Encoded dot, slash or backslash survive URL parsing, but a server or gateway that decodes them
-// may route the request outside the allowed path.
-const ENCODED_PATH_SEPARATOR = /%2e|%2f|%5c/i;
+// Characters that survive URL parsing but that a server or gateway may resolve differently, routing the
+// request outside the allowed path: encoded dot, slash or backslash, an encoded percent (decoded twice
+// it becomes one of those), and the semicolon of path parameters (Tomcat and Spring resolve "..;" to "..").
+// This is the set Spring Security's StrictHttpFirewall rejects by default.
+const AMBIGUOUS_PATH_CHARS = /%2e|%2f|%5c|%25|%3b|;/i;
 
 /**
  * Checks whether target is base itself or below it.
  * Compares the parsed origin (scheme, host, port) exactly and the path on whole segments instead of
  * raw string prefixes, so "https://a.example.com@169.254.169.254/", "https://a.example.com.attacker.net/",
  * "https://a.example.com:4431/" or "https://a.example.com/v1beta" are not under "https://a.example.com/v1".
- * target must be an http(s) URL without userinfo. Below a path-scoped base, encoded path separators are refused.
+ * target must be an http(s) URL without userinfo. Below a path-scoped base, paths with AMBIGUOUS_PATH_CHARS are refused.
  * base is only parsed, not validated: callers check their own config values (see parseAllowListEntry).
  * Both are parsed with WHATWG URL, the same parser axios uses for the request, so pass target in the
  * form that is sent (after normalizeRequestUri).
@@ -308,7 +310,7 @@ function isUrlUnderBase(target, base) {
   if (basePath === '/') {
     return true;
   }
-  if (ENCODED_PATH_SEPARATOR.test(targetUrl.pathname)) {
+  if (AMBIGUOUS_PATH_CHARS.test(targetUrl.pathname)) {
     return false;
   }
   if (targetUrl.pathname === basePath) {
