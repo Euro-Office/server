@@ -165,6 +165,8 @@ describe('isUrlInAllowList', () => {
     // Scheme-only prefix entries matched every URL before, now they match nothing
     ['https://', 'https://nc.example.com/'],
     ['http', 'http://nc.example.com/'],
+    // An empty entry (e.g. from an unset template variable) matched every URL before
+    ['', 'http://169.254.169.254/'],
     // Entry with userinfo, query or fragment is invalid
     ['https://user@nc.example.com', 'https://user@nc.example.com/'],
     ['https://nc.example.com/?a=1', 'https://nc.example.com/?a=1'],
@@ -221,6 +223,12 @@ describe('isAllowDirectRequest', () => {
     expect(utils.isAllowDirectRequest(mockCtx, 'https://other.example.com/f.docx', false)).toBe(true);
     expect(warnings.length).toBeGreaterThan(0);
     expect(warnings[0][1]).toEqual(['nc.example.com']);
+  });
+
+  test('an empty-string entry matches nothing', () => {
+    const {mockCtx} = createDirectIfInContext({allowList: [''], jwtToken: false});
+    expect(utils.isAllowDirectRequest(mockCtx, 'http://169.254.169.254/', false)).toBe(false);
+    expect(utils.isAllowDirectRequest(mockCtx, 'https://nc.example.com/f.docx', false)).toBe(false);
   });
 
   test('a non-empty allowList takes precedence over jwtToken', () => {
