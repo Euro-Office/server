@@ -68,7 +68,10 @@ describe('isUrlInAllowList', () => {
     ['https://nc.example.com/apps', 'https://nc.example.com/apps/f.docx?x=1'],
     ['https://nc.example.com/apps/', 'https://nc.example.com/apps/sub/f.docx'],
     // Encoded characters elsewhere are fine when the whole origin is allowed
-    ['https://nc.example.com', 'https://nc.example.com/a%2fb/f.docx']
+    ['https://nc.example.com', 'https://nc.example.com/a%2fb/f.docx'],
+    ['https://nc.example.com', 'https://nc.example.com/a;b/100%25.docx'],
+    // ";" and "%" in the query do not matter below a path-scoped entry
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/f.docx?a=1;b=100%25']
   ])('allows %s -> %s', (allowEntry, url) => {
     expect(utils.isUrlInAllowList(url, allowEntry)).toBe(true);
   });
@@ -104,6 +107,12 @@ describe('isUrlInAllowList', () => {
     ['https://nc.example.com/apps', 'https://nc.example.com/apps/..%2fadmin'],
     ['https://nc.example.com/apps', 'https://nc.example.com/apps%2f..%2fadmin'],
     ['https://nc.example.com/apps', 'https://nc.example.com/apps/..%5cadmin'],
+    // Double-encoded dot or slash that a gateway decoding twice turns into "../"
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/%252e%252e/admin'],
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/..%252fadmin'],
+    // Path parameters: Tomcat and Spring resolve "..;" to ".."
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/..;/admin'],
+    ['https://nc.example.com/apps', 'https://nc.example.com/apps/..%3b/admin'],
     // Raw backslash is a path separator for http(s)
     ['https://nc.example.com/apps', 'https://nc.example.com/apps\\..\\admin'],
     // Entry without scheme is invalid and matches nothing
