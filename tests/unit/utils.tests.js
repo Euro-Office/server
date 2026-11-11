@@ -169,8 +169,24 @@ describe('isAllowDirectRequest', () => {
     });
     expect(utils.isAllowDirectRequest(mockCtx, 'https://nc.example.com/f.docx', false)).toBe(false);
     expect(utils.isAllowDirectRequest(mockCtx, 'https://other.example.com/f.docx', false)).toBe(true);
-    expect(warnings.length).toBeGreaterThan(0);
-    expect(warnings[0][1]).toEqual(['nc.example.com']);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0][1]).toEqual([0]);
+  });
+
+  test('warns once per allowList and does not log the entries', () => {
+    const allowList = ['https://user:s3cret@nc.example.com', 'https://other.example.com'];
+    const {mockCtx, warnings} = createDirectIfInContext({allowList, jwtToken: false});
+    for (let i = 0; i < 3; ++i) {
+      expect(utils.isAllowDirectRequest(mockCtx, 'https://nc.example.com/f.docx', false)).toBe(false);
+    }
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0][1]).toEqual([0]);
+    expect(JSON.stringify(warnings)).not.toContain('s3cret');
+
+    // A reloaded config is a new array and is checked again
+    const reloaded = createDirectIfInContext({allowList: [...allowList], jwtToken: false});
+    utils.isAllowDirectRequest(reloaded.mockCtx, 'https://nc.example.com/f.docx', false);
+    expect(reloaded.warnings).toHaveLength(1);
   });
 
   test('an empty-string entry matches nothing', () => {
