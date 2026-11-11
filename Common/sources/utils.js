@@ -270,10 +270,54 @@ function getContentDisposition(opt_filename, opt_useragent, opt_type) {
 }
 exports.getContentDisposition = getContentDisposition;
 
-const DIRECT_REQUEST_PROTOCOLS = ['http:', 'https:'];
+const HTTP_PROTOCOLS = ['http:', 'https:'];
 // Encoded dot, slash or backslash survive URL parsing, but a server or gateway that decodes them
 // may route the request outside the allowed path.
 const ENCODED_PATH_SEPARATOR = /%2e|%2f|%5c/i;
+
+/**
+ * Checks whether target is base itself or below it.
+ * Compares the parsed origin (scheme, host, port) exactly and the path on whole segments instead of
+ * raw string prefixes, so "https://a.example.com@169.254.169.254/", "https://a.example.com.attacker.net/",
+ * "https://a.example.com:4431/" or "https://a.example.com/v1beta" are not under "https://a.example.com/v1".
+ * target must be an http(s) URL without userinfo. Below a path-scoped base, encoded path separators are refused.
+ * base is only parsed, not validated: callers check their own config values (see parseAllowListEntry).
+ * Both are parsed with WHATWG URL, the same parser axios uses for the request, so pass target in the
+ * form that is sent (after normalizeRequestUri).
+ * @param {string} target - The request URL.
+ * @param {string|URL} base - The base URL.
+ * @returns {boolean}
+ */
+function isUrlUnderBase(target, base) {
+  let baseUrl;
+  let targetUrl;
+  try {
+    baseUrl = base instanceof URL ? base : new URL(base);
+    targetUrl = new URL(target);
+  } catch (_) {
+    return false;
+  }
+  if (!HTTP_PROTOCOLS.includes(targetUrl.protocol) || targetUrl.username || targetUrl.password) {
+    return false;
+  }
+  if (targetUrl.origin !== baseUrl.origin) {
+    return false;
+  }
+  const basePath = baseUrl.pathname;
+  // Root path means the whole origin is allowed.
+  if (basePath === '/') {
+    return true;
+  }
+  if (ENCODED_PATH_SEPARATOR.test(targetUrl.pathname)) {
+    return false;
+  }
+  if (targetUrl.pathname === basePath) {
+    return true;
+  }
+  const boundary = basePath.endsWith('/') ? basePath : basePath + '/';
+  return targetUrl.pathname.startsWith(boundary);
+}
+exports.isUrlUnderBase = isUrlUnderBase;
 
 /**
  * Parses an externalRequest.directIfIn.allowList entry.
@@ -293,52 +337,22 @@ function parseAllowListEntry(allowEntry) {
   } catch (_) {
     return null;
   }
-  if (!DIRECT_REQUEST_PROTOCOLS.includes(entry.protocol) || entry.username || entry.password || entry.search || entry.hash) {
+  if (!HTTP_PROTOCOLS.includes(entry.protocol) || entry.username || entry.password || entry.search || entry.hash) {
     return null;
   }
   return entry;
 }
 
 /**
- * Checks whether uri is covered by an allowList entry.
- * Compares the parsed origin exactly and the path on segment boundaries instead of raw string prefixes,
- * so "https://nc.example.com@169.254.169.254/", "https://nc.example.com.attacker.net/" or
- * "https://nc.example.com:4431/" do not match the entry "https://nc.example.com".
- * uri is parsed with WHATWG URL, the same parser axios uses for the request.
+ * Checks whether uri is covered by an allowList entry: the entry must be valid (parseAllowListEntry)
+ * and uri under it (isUrlUnderBase).
  * @param {string} uri - The request URL.
  * @param {string} allowEntry - The allowList entry.
  * @returns {boolean}
  */
 function isUrlInAllowList(uri, allowEntry) {
   const entry = parseAllowListEntry(allowEntry);
-  if (!entry) {
-    return false;
-  }
-  let target;
-  try {
-    target = new URL(uri);
-  } catch (_) {
-    return false;
-  }
-  if (!DIRECT_REQUEST_PROTOCOLS.includes(target.protocol) || target.username || target.password) {
-    return false;
-  }
-  if (target.origin !== entry.origin) {
-    return false;
-  }
-  const entryPath = entry.pathname;
-  // Root path means the whole origin is allowed.
-  if (entryPath === '/') {
-    return true;
-  }
-  if (ENCODED_PATH_SEPARATOR.test(target.pathname)) {
-    return false;
-  }
-  if (target.pathname === entryPath) {
-    return true;
-  }
-  const boundary = entryPath.endsWith('/') ? entryPath : entryPath + '/';
-  return target.pathname.startsWith(boundary);
+  return !!entry && isUrlUnderBase(uri, entry);
 }
 exports.isUrlInAllowList = isUrlInAllowList;
 
