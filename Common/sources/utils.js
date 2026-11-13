@@ -285,7 +285,7 @@ const AMBIGUOUS_PATH_CHARS = /%2e|%2f|%5c|%25|%3b|;/i;
  * target must be an http(s) URL without userinfo. Below a path-scoped base, paths with AMBIGUOUS_PATH_CHARS are refused.
  * base is only parsed, not validated: callers check their own config values (see parseAllowListEntry).
  * Both are parsed with WHATWG URL, the same parser axios uses for the request, so pass target in the
- * form that is sent (after normalizeRequestUri).
+ * form that is sent, i.e. after the URI.serialize(URI.parse()) pass of the request helpers.
  * @param {string} target - The request URL.
  * @param {string|URL} base - The base URL.
  * @returns {boolean}
