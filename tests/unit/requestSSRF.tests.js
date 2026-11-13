@@ -117,9 +117,10 @@ describe('Server-Side Request Forgery (SSRF)', () => {
 
     it('should not fetch: redirect to denied ip outside the allowList', async () => {
       const directCtx = createCtx({allowList: [`http://${GOOD_HOST}:${GOOD_PORT_REDIRECT}`]});
+      // Refused by the filtering agent, not by an unreachable host
       await expect(
         utils.downloadUrlPromise(directCtx, redirectUrl, commonTestParams.timeout, commonTestParams.limit, null, false, null)
-      ).rejects.toThrow();
+      ).rejects.toThrow('is not allowed');
     });
 
     it('should not fetch: redirect outside the allowList when external requests are not allowed', async () => {
