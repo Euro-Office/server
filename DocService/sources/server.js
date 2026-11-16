@@ -80,6 +80,8 @@ const {startHttpServer} = require('./serverStartup');
 const metrics = require('./../../Common/sources/metrics');
 const os = require('os');
 
+const DOCUMENTS_LIST_LIMIT = 100;
+
 const cfgWopiEnable = config.get('wopi.enable');
 const cfgWopiDummyEnable = config.get('wopi.dummy.enable');
 const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilderEnable');
@@ -329,6 +331,9 @@ docsCoServer.install(server, app, startupError => {
   metrics.registerDocServiceMetrics(docsCoServer.getConnections, docsCoServer.getConvertQueueLength);
   metrics.registerHostMetrics([config.get('storage.fs.folderPath'), os.tmpdir()]);
   app.get('/internal/metrics', utils.checkClientIp, metrics.handler);
+  app.get('/internal/documents', utils.checkClientIp, (req, res) => {
+    res.json(metrics.summarizeDocuments(docsCoServer.getConnections(), DOCUMENTS_LIST_LIMIT));
+  });
   //todo dest
   const fileForms = multer({limits: {fieldSize: cfgDownloadMaxBytes}});
   app.get('/hosting/discovery', checkWopiEnable, utils.checkClientIp, wopiClient.discovery);
