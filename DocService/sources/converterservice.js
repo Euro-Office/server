@@ -137,7 +137,7 @@ function* getConvertUrl(ctx, baseUrl, fileToPath, title) {
   }
   return yield storage.getSignedUrl(ctx, baseUrl, fileToPath, commonDefines.c_oAscUrlTypes.Temporary, title);
 }
-function* convertByCmd(ctx, cmd, async, opt_fileTo, opt_taskExist, opt_priority, opt_expiration, opt_queue, opt_checkPassword) {
+function* convertByCmd(ctx, cmd, async, opt_fileTo, opt_taskCreated, opt_priority, opt_expiration, opt_queue, opt_checkPassword) {
   const docId = cmd.getDocId();
   let startDate = null;
   if (clientStatsD) {
@@ -145,8 +145,8 @@ function* convertByCmd(ctx, cmd, async, opt_fileTo, opt_taskExist, opt_priority,
   }
   ctx.logger.debug('Start convert request');
 
-  let bCreate = false;
-  if (!opt_taskExist) {
+  let bCreate = !!opt_taskCreated;
+  if (!opt_taskCreated) {
     const task = new taskResult.TaskResultData();
     task.tenant = ctx.tenant;
     task.key = docId;
@@ -333,7 +333,14 @@ function convertRequest(req, res, isJson) {
         }
       }
       //todo use hash of params as id
-      const docId = 'conv_' + params.key + '_' + outputFormat;
+      let docId;
+      if (params.key) {
+        docId = 'conv_' + params.key + '_' + outputFormat;
+      } else {
+        const task = yield* taskResult.addRandomKeyTask(ctx, undefined, 'conv_', 8);
+        docId = task.key;
+        ctx.setDocId(docId);
+      }
       const cmd = new commonDefines.InputCommand();
       cmd.setCommand('conv');
       cmd.setUrl(params.url);
@@ -440,7 +447,7 @@ function convertRequest(req, res, isJson) {
       }
       if (constants.AVS_OFFICESTUDIO_FILE_UNKNOWN !== cmd.getOutputFormat()) {
         const fileTo = constants.OUTPUT_NAME + '.' + outputExt;
-        const status = yield* convertByCmd(ctx, cmd, async, fileTo, undefined, undefined, undefined, undefined, true);
+        const status = yield* convertByCmd(ctx, cmd, async, fileTo, !params.key, undefined, undefined, undefined, true);
         if (status.end) {
           const fileToPath = yield* getConvertPath(ctx, docId, fileTo, cmd.getOutputFormat());
           status.setExtName(path.extname(fileToPath));
