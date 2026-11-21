@@ -66,6 +66,11 @@ FROM web-base AS server
         cd /server/AdminPanel/server && \
         pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/adminpanel"
 
+    # Licence list and texts of the npm packages bundled above, from the installed packages
+    RUN node /server/3d-party-lic-report/npm-licences.js "${BUILD_ROOT}/licenses" \
+            /server/Common /server/DocService /server/FileConverter /server/Metrics \
+            /server/AdminPanel/server /server/AdminPanel/client
+
     ENV APP_NAME=${COMPANY_NAME}
 
     RUN cd /server/AdminPanel/client && \
