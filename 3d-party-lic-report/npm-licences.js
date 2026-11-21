@@ -20,7 +20,8 @@ if (!out || !projects.length) {
   process.exit(2);
 }
 
-const licenceFile = /^(licen[cs]e|copying|notice)([.-].*)?$/i;
+// LICENSE, COPYING, NOTICE and variants such as THIRD_PARTY_LICENSES.txt, but no code
+const isLicenceFile = file => /licen[cs]e|copying|notice/i.test(file) && !/\.([cm]?[jt]sx?|json|map)$/i.test(file);
 const packages = new Map();
 for (const project of projects) {
   // npm ls exits non-zero on peer warnings too; the paths it prints are what is installed.
@@ -43,7 +44,7 @@ const lines = ['## Third-party npm packages', '',
   'Bundled into the server binaries and the AdminPanel. Each entry names its licence and the licence files taken from the installed package.', ''];
 let missing = 0;
 for (const [id, {dir, license}] of [...packages].sort(([a], [b]) => a.localeCompare(b))) {
-  const files = fs.readdirSync(dir).filter(file => licenceFile.test(file) && fs.statSync(path.join(dir, file)).isFile());
+  const files = fs.readdirSync(dir).filter(file => isLicenceFile(file) && fs.statSync(path.join(dir, file)).isFile());
   for (const file of files) {
     fs.mkdirSync(path.join(out, id), {recursive: true});
     fs.copyFileSync(path.join(dir, file), path.join(out, id, file));
