@@ -89,8 +89,10 @@ const cfgNewFileTemplate = config.get('services.CoAuthoring.server.newFileTempla
 const SAVE_TYPE_PART_START = 0;
 const SAVE_TYPE_COMPLETE = 2;
 const SAVE_TYPE_COMPLETE_ALL = 3;
-//shape of the key addRandomKeyTaskCmd hands out: '_' + number
-const SAVE_KEY_REGEX = /^_\d+$/;
+const SAVE_KEY_NONCE_BYTES = 16;
+const SAVE_KEY_MAC_LENGTH = 32;
+//save key handed out by addSaveKeyTaskCmd: '_' + random nonce + MAC over document, user and nonce (hex)
+const SAVE_KEY_REGEX = /^_([0-9a-f]{32})([0-9a-f]{32})$/;
 
 const clientStatsD = statsDClient.getClient();
 const redisKeyShutdown = cfgRedisPrefix + constants.REDIS_KEY_SHUTDOWN;
@@ -377,6 +379,46 @@ function* addRandomKeyTaskCmd(ctx, cmd) {
   //set saveKey as postfix to fix vulnerability with path traversal to docId or other files
   cmd.setSaveKey(task.key.substring(docId.length));
 }
+/**
+ * MAC that ties a save key nonce to the document and the user it was issued for.
+ * @param {operationContext.Context} ctx
+ * @param {string} docId
+ * @param {string} nonce
+ * @returns {Promise<string>}
+ */
+async function getSaveKeyMac(ctx, docId, nonce) {
+  const secret = await tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Session);
+  if (!secret) {
+    throw new Error('getSaveKeyMac: no session secret');
+  }
+  const data = JSON.stringify(['savekey', docId, ctx.userId ?? null, nonce]);
+  return crypto.createHmac('sha256', secret).update(data).digest('hex').substring(0, SAVE_KEY_MAC_LENGTH);
+}
+/**
+ * Issue the key a save in parts continues under. The client sends it back with every later part.
+ */
+function* addSaveKeyTaskCmd(ctx, cmd) {
+  const docId = cmd.getDocId();
+  const nonce = crypto.randomBytes(SAVE_KEY_NONCE_BYTES).toString('hex');
+  const saveKey = '_' + nonce + (yield getSaveKeyMac(ctx, docId, nonce));
+  //the key is already random, so no further bytes are appended (size 0); the task row reserves it
+  yield* taskResult.addRandomKeyTask(ctx, docId, docId + saveKey, 0);
+  cmd.setSaveKey(saveKey);
+}
+/**
+ * Accept only a save key that addSaveKeyTaskCmd issued for this document and user.
+ */
+function* checkSaveKey(ctx, cmd) {
+  const saveKey = cmd.getSaveKey();
+  const match = 'string' === typeof saveKey ? SAVE_KEY_REGEX.exec(saveKey) : null;
+  if (match) {
+    const mac = yield getSaveKeyMac(ctx, cmd.getDocId(), match[1]);
+    if (crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(mac))) {
+      return;
+    }
+  }
+  throw new Error(`saveParts: unexpected savekey: ${saveKey}`);
+}
 function addPasswordToCmd(ctx, cmd, docPasswordStr, originFormat) {
   const docPassword = sqlBase.DocumentPassword.prototype.getDocPassword(ctx, docPasswordStr);
   if (docPassword.current) {
@@ -425,11 +467,6 @@ function changeFormatByOrigin(ctx, row, format) {
 function* saveParts(ctx, cmd, filename) {
   let result = false;
   const saveType = cmd.getSaveType();
-  const saveKey = cmd.getSaveKey();
-  //the client only echoes a key issued by addRandomKeyTaskCmd; anything else would choose where the part is written
-  if (saveKey && !('string' === typeof saveKey && SAVE_KEY_REGEX.test(saveKey))) {
-    throw new Error(`saveParts: unexpected savekey: ${saveKey}`);
-  }
   if (SAVE_TYPE_COMPLETE_ALL !== saveType) {
     const ext = pathModule.extname(filename);
     const saveIndex = parseInt(cmd.getSaveIndex()) || 1; //prevent path traversal
@@ -439,8 +476,14 @@ function* saveParts(ctx, cmd, filename) {
   if (/[/\\]/.test(filename)) {
     throw new Error(`saveParts: unexpected file name: ${filename}`);
   }
-  if ((SAVE_TYPE_PART_START === saveType || SAVE_TYPE_COMPLETE_ALL === saveType) && !cmd.getSaveKey()) {
-    yield* addRandomKeyTaskCmd(ctx, cmd);
+  //the save key names the folder the parts and the result go to: only a first part gets a new one,
+  //every other request must send back the key issued for this document and user
+  if (cmd.getSaveKey()) {
+    yield* checkSaveKey(ctx, cmd);
+  } else if (SAVE_TYPE_PART_START === saveType || SAVE_TYPE_COMPLETE_ALL === saveType) {
+    yield* addSaveKeyTaskCmd(ctx, cmd);
+  } else {
+    throw new Error(`saveParts: savetype ${saveType} without savekey`);
   }
   if (cmd.getUrl()) {
     result = true;
