@@ -93,6 +93,18 @@ describe('POST /docbuilder', () => {
     expect(res.statusCode).toBe(404);
   });
 
+  test.each([
+    ['the string "false"', 'false'],
+    ['the string "true"', 'true'],
+    ['the number 1', 1]
+  ])('does not start a job when the setting is %s', async (_name, value) => {
+    useConfig(tenantConfig({enable: value}));
+    const res = makeResponse();
+    await converterService.builder(makeRequest({token: fileUrlToken()}), res);
+    expect(taskCreated).toBe(false);
+    expect(res.statusCode).toBe(404);
+  });
+
   test('does not start a job when the setting is missing from the tenant config', async () => {
     useConfig(tenantConfig(undefined));
     const res = makeResponse();
