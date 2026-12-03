@@ -34,6 +34,11 @@
  */
 
 /*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
+/*
  -------------------------------------------------- --view-mode----------------------------------------------------- ------------
  * 1) For the view mode, we update the page (without a quick transition) so that the user is not considered editable and does not
  * held the document for assembly (if you do not wait, then the quick transition from view to edit is incomprehensible when the document has already been assembled)

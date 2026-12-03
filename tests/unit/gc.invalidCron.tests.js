@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ */
+
 'use strict';
 
 // documentsCron and filesCron can be changed in the AdminPanel, whose schema

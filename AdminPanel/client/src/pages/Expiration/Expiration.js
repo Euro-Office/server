@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import {useState, useRef} from 'react';
 import {useSelector, useDispatch} from 'react-redux';
 import {saveConfig, selectConfig} from '../../store/slices/configSlice';

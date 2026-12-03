@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: Euro-Office contributors
+
 
 # This smoke test is run inside a disposable full-stack DocumentServer
 # container. It deliberately executes the DocService binary produced by pkg;
