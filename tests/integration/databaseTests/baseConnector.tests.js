@@ -23,6 +23,11 @@
  *
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 const {describe, test, expect, afterAll} = require('@jest/globals');
 const config = require('../../../Common/node_modules/config');
 

@@ -6,6 +6,11 @@
  * version 3 as published by the Free Software Foundation.
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 'use strict';
 
 require('./testSetup');

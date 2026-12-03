@@ -23,6 +23,11 @@
  *
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 var WORD_FUNCTIONS = {};
 
 (function(){

@@ -1,3 +1,8 @@
+/*
+ * SPDX-License-Identifier: AGPL-3.0-only
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ */
+
 'use strict';
 
 // These tests cover the Redis editor-data GC path. The documentsCron/TTL rule

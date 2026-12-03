@@ -23,6 +23,11 @@
  *
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 let aiModelsList = new ListView(document.getElementById('ai-models-list'), {
 	renderItem: function(model) {
 		var createdEl = document.createElement('div');
