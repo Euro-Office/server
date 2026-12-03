@@ -22,8 +22,16 @@ describe('npm-licences.js', () => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), 'npm-licences-'));
     const project = path.join(root, 'project');
     writePackage(project, {name: 'project', version: '1.0.0', dependencies: {lib: '1.2.3', old: '0.1.0'}, devDependencies: {tool: '1.0.0'}});
-    writePackage(path.join(project, 'node_modules/lib'), {name: 'lib', version: '1.2.3', license: 'MIT', dependencies: {'@scope/dep': '2.0.0'}}, {'LICENSE.md': 'lib licence', 'THIRD_PARTY_LICENSES.txt': 'bundled', 'license.js': 'code'});
-    writePackage(path.join(project, 'node_modules/@scope/dep'), {name: '@scope/dep', version: '2.0.0', license: 'ISC'}, {LICENSE: 'dep licence', NOTICE: 'dep notice'});
+    writePackage(
+      path.join(project, 'node_modules/lib'),
+      {name: 'lib', version: '1.2.3', license: 'MIT', dependencies: {'@scope/dep': '2.0.0'}},
+      {'LICENSE.md': 'lib licence', 'THIRD_PARTY_LICENSES.txt': 'bundled', 'license.js': 'code'}
+    );
+    writePackage(
+      path.join(project, 'node_modules/@scope/dep'),
+      {name: '@scope/dep', version: '2.0.0', license: 'ISC'},
+      {LICENSE: 'dep licence', NOTICE: 'dep notice'}
+    );
     writePackage(path.join(project, 'node_modules/old'), {name: 'old', version: '0.1.0', licenses: [{type: 'MIT'}]});
     writePackage(path.join(project, 'node_modules/tool'), {name: 'tool', version: '1.0.0', license: 'MIT'}, {LICENSE: 'tool licence'});
     const out = path.join(root, 'out');
