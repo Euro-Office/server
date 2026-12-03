@@ -1192,7 +1192,9 @@ const c_oAscSecretType = {
   Browser: 0,
   Inbox: 1,
   Outbox: 2,
-  Session: 3
+  Session: 3,
+  Wopi: 4,
+  WopiConvert: 5
 };
 const c_oAscQueueType = {
   rabbitmq: 'rabbitmq',

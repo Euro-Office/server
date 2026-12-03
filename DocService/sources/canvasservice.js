@@ -1833,11 +1833,11 @@ exports.downloadFile = function (req, res) {
       let isInJwtToken = false;
       let errorDescription;
       let headers, fromTemplate, requestedTemplateExt;
-      const authRes = yield docsCoServer.getRequestParams(ctx, req);
+      const authRes = yield docsCoServer.getRequestParams(ctx, req, undefined, true);
       if (authRes.code === constants.NO_ERROR) {
         const decoded = authRes.params;
-        if (wopiClient.isWopiJwtToken(decoded) && !authRes.isDecoded) {
-          // fileInfo (FileUrl, headers) is only trustworthy when it came from a token we signed
+        if (wopiClient.isWopiJwtToken(decoded) && !authRes.isWopi) {
+          // fileInfo (FileUrl, headers) is only trusted from a token signed with the WOPI key
           errorDescription = 'access deny';
         } else if (wopiClient.isWopiJwtToken(decoded)) {
           if (decoded.fileInfo.Size === 0) {
