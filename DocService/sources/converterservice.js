@@ -45,6 +45,7 @@ const sqlBase = require('./databaseConnectors/baseConnector');
 const utilsDocService = require('./utilsDocService');
 
 const cfgTokenEnableBrowser = config.get('services.CoAuthoring.token.enable.browser');
+const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilder.enable');
 
 const CONVERT_ASYNC_DELAY = 1000;
 
@@ -463,6 +464,13 @@ function builderRequest(req, res) {
       ctx.initFromRequest(req);
       yield ctx.initTenantCache();
       ctx.logger.info('builderRequest start');
+      // The Document Builder API runs scripts. It is off unless an admin switches it on.
+      const tenDocbuilderEnable = ctx.getCfg('services.CoAuthoring.server.docbuilder.enable', cfgDocbuilderEnable);
+      if (!tenDocbuilderEnable) {
+        ctx.logger.warn('builderRequest refused: services.CoAuthoring.server.docbuilder.enable is off');
+        res.sendStatus(404);
+        return;
+      }
       const authRes = yield docsCoServer.getRequestParams(ctx, req);
       const params = authRes.params;
       let docId = params.key;
