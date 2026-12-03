@@ -1281,6 +1281,8 @@ function fillJwtForRequest(ctx, payload, secret, opt_inBody) {
   } else {
     data = {payload};
   }
+  //set last, so a value in the payload cannot replace it
+  data[constants.JWT_PURPOSE_CLAIM] = constants.JWT_PURPOSE_OUTBOX;
 
   const options = {algorithm: tenTokenOutboxAlgorithm, expiresIn: tenTokenOutboxExpires};
   return jwt.sign(data, getJwtHsKey(secret), options);
