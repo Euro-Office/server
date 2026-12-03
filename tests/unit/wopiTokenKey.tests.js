@@ -91,22 +91,47 @@ describe('keys of the tokens the document server signs for WOPI', () => {
   });
 });
 
+// A WOPI host that answers CheckFileInfo with wopiEditorPayload().fileInfo; nothing is cached or locked.
+function mockWopiHost() {
+  // A generator that allows the host at once (0).
+  jest.spyOn(utils, 'checkHostFilter').mockImplementation(() => ({
+    [Symbol.iterator]() {
+      return this;
+    },
+    next: () => ({done: true, value: 0})
+  }));
+  jest.spyOn(wopiUtils, 'fillStandardHeaders').mockImplementation(async () => {});
+  jest.spyOn(utils, 'downloadUrlPromise').mockImplementation(async () => ({
+    response: {headers: {}},
+    body: JSON.stringify(wopiEditorPayload().fileInfo)
+  }));
+  jest.spyOn(taskResult, 'select').mockImplementation(async () => []);
+  wopiClient.setIsShutdown(true);
+}
+
+function wopiPageRequest(params) {
+  const headers = {host: 'ds.example'};
+  return {
+    query: {wopisrc: WOPI_SRC},
+    params,
+    body: {access_token: 'host-token', access_token_ttl: '3600000'},
+    headers,
+    cookies: {},
+    url: '/hosting/wopi',
+    get: name => headers[name.toLowerCase()]
+  };
+}
+
+function renderedParams() {
+  const res = makeResponse();
+  res.render = jest.fn();
+  return res;
+}
+
 describe('WOPI editor token from refreshFile', () => {
   beforeEach(() => {
-    // A generator that allows the host at once (0).
-    jest.spyOn(utils, 'checkHostFilter').mockImplementation(() => ({
-      [Symbol.iterator]() {
-        return this;
-      },
-      next: () => ({done: true, value: 0})
-    }));
-    jest.spyOn(wopiUtils, 'fillStandardHeaders').mockImplementation(async () => {});
-    jest.spyOn(utils, 'downloadUrlPromise').mockImplementation(async () => ({
-      response: {headers: {}},
-      body: JSON.stringify(wopiEditorPayload().fileInfo)
-    }));
-    jest.spyOn(taskResult, 'select').mockImplementation(async () => []);
-    wopiClient.setIsShutdown(true);
+    useTenantConfig();
+    mockWopiHost();
   });
   afterEach(() => {
     wopiClient.setIsShutdown(false);
@@ -139,6 +164,29 @@ describe('WOPI editor token from refreshFile', () => {
     const res = await docsCoServer.checkJwt(ctx, await refreshedToken(ctx), Browser, true);
     expect(res.decoded?.key).toBeDefined();
     expect(res.isWopi).toBe(true);
+  });
+});
+
+describe('WOPI editor page', () => {
+  beforeEach(() => {
+    useTenantConfig();
+    mockWopiHost();
+  });
+  afterEach(() => {
+    wopiClient.setIsShutdown(false);
+  });
+
+  test('gives the editor a token signed with the WOPI key', async () => {
+    const res = renderedParams();
+    await wopiClient.getEditorHtml(wopiPageRequest({documentType: 'word', mode: 'edit'}), res);
+    expect(res.render).toHaveBeenCalledTimes(1);
+    const token = res.render.mock.calls[0][1].token;
+    expect(token).toBeDefined();
+    expect(() => jwt.verify(token, CONFIGURED_SECRET)).toThrow();
+    expect(jwt.verify(token, tenantManager.deriveSecret(CONFIGURED_SECRET, 'wopi')).userAuth.wopiSrc).toBe(WOPI_SRC);
+    const ctx = makeCtx();
+    expect((await docsCoServer.checkJwt(ctx, token, Inbox)).decoded).toBeNull();
+    expect((await docsCoServer.checkJwt(ctx, token, Browser, true)).isWopi).toBe(true);
   });
 });
 
@@ -255,5 +303,29 @@ describe('GET /hosting/wopi/convert-and-edit-handler', () => {
   test('refuses a WOPI editor token', async () => {
     await handle(sign({docId: 'conv1'}, tenantManager.deriveSecret(CONFIGURED_SECRET, 'wopi')));
     expect(selectedDocId).toBeUndefined();
+  });
+
+  test('accepts the token the convert-and-edit page hands out', async () => {
+    mockWopiHost();
+    // The page does not read the conversion; the handler does (recorded as in beforeEach).
+    taskResult.select.mockImplementation(async (_ctx, docId) => {
+      selectedDocId = docId;
+      throw new Error('not read in this test');
+    });
+    jest.spyOn(converterService, 'convertAndEdit').mockImplementation(async () => 'conv1');
+    const res = renderedParams();
+    try {
+      await wopiClient.getConverterHtml(wopiPageRequest({ext: 'doc', targetext: 'docx'}), res);
+    } finally {
+      wopiClient.setIsShutdown(false);
+    }
+    expect(res.render).toHaveBeenCalledTimes(1);
+    const statusHandler = res.render.mock.calls[0][1].statusHandler;
+    expect(statusHandler).toBeDefined();
+    const token = new URL(statusHandler).searchParams.get('token');
+    expect(() => jwt.verify(token, CONFIGURED_SECRET)).toThrow();
+    selectedDocId = undefined;
+    await handle(token);
+    expect(selectedDocId).toBe('conv1');
   });
 });
