@@ -739,7 +739,7 @@ function getEditorHtml(req, res) {
       }
 
       const canEdit = fileInfo.UserCanOnlyComment || fileInfo.UserCanWrite || fileInfo.UserCanReview;
-      if (!canEdit) {
+      if (!canEdit && userAuth.mode !== 'view') {
         ctx.logger.warn('wopiEditor: edit mode is not allowed, fallback to view mode');
         userAuth.mode = 'view';
         userAuth.forcedViewMode = true;
