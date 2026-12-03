@@ -464,10 +464,18 @@ function builderRequest(req, res) {
       ctx.initFromRequest(req);
       yield ctx.initTenantCache();
       ctx.logger.info('builderRequest start');
-      // The Document Builder API runs scripts. It is off unless an admin switches it on.
+      // The Document Builder API runs scripts. It is off unless an admin switches it on (only the boolean true does).
       const tenDocbuilderEnable = ctx.getCfg('services.CoAuthoring.server.docbuilder.enable', cfgDocbuilderEnable);
-      if (!tenDocbuilderEnable) {
-        ctx.logger.warn('builderRequest refused: services.CoAuthoring.server.docbuilder.enable is off');
+      if (true !== tenDocbuilderEnable) {
+        if (false === tenDocbuilderEnable) {
+          ctx.logger.warn('builderRequest refused: services.CoAuthoring.server.docbuilder.enable is off');
+        } else {
+          ctx.logger.warn(
+            'builderRequest refused: services.CoAuthoring.server.docbuilder.enable is %j (%s), only the boolean true switches it on',
+            tenDocbuilderEnable,
+            typeof tenDocbuilderEnable
+          );
+        }
         res.sendStatus(404);
         return;
       }
