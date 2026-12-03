@@ -1608,8 +1608,16 @@ function checkJwt(ctx, token, type) {
       ctx.logger.warn('empty secret: token = %s', token);
     }
     try {
-      res.decoded = jwt.verify(token, utils.getJwtHsKey(secret), tenTokenVerifyOptions);
-      ctx.logger.debug('checkJwt success: decoded = %j', res.decoded);
+      const decoded = jwt.verify(token, utils.getJwtHsKey(secret), tenTokenVerifyOptions);
+      if (decoded && 'object' === typeof decoded && undefined !== decoded[constants.JWT_PURPOSE_CLAIM]) {
+        //the document server signed this token for a request to another service
+        ctx.logger.warn('checkJwt error: token for outgoing requests is not accepted: token = %s', token);
+        res.code = constants.JWT_ERROR_CODE;
+        res.description = constants.JWT_ERROR_REASON + 'token not accepted here';
+      } else {
+        res.decoded = decoded;
+        ctx.logger.debug('checkJwt success: decoded = %j', res.decoded);
+      }
     } catch (err) {
       ctx.logger.warn('checkJwt error: name = %s message = %s token = %s', err.name, err.message, token);
       if ('TokenExpiredError' === err.name) {

@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 const {describe, test, expect, beforeEach, afterEach, jest} = require('@jest/globals');
+// The jsonwebtoken instance DocsCoServer uses.
+const jwt = require('../../DocService/node_modules/jsonwebtoken');
 const operationContext = require('../../Common/sources/operationContext');
 const utils = require('../../Common/sources/utils');
 const constants = require('../../Common/sources/constants');
@@ -18,7 +20,9 @@ const SESSION_SECRET = 'session-secret-for-tests';
 const OUTBOX_SECRET = 'outbox-secret-for-tests';
 const ctx = operationContext.global;
 
-const sign = (payload, secret = INBOX_SECRET) => utils.fillJwtForRequest(ctx, payload, secret, true);
+// Signs a token as the integration does. Tokens the document server signs for its own outgoing requests
+// (utils.fillJwtForRequest) are not accepted as input.
+const sign = (payload, secret = INBOX_SECRET) => jwt.sign(payload, utils.getJwtHsKey(secret), {algorithm: 'HS256', expiresIn: '5m'});
 
 function createReq({body, query = {}, headers = {}, params = {}} = {}) {
   const lowerHeaders = {};

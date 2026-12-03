@@ -292,6 +292,10 @@ exports.JWT_EXPIRED_CODE = 4005;
 exports.JWT_EXPIRED_REASON = 'token:';
 exports.JWT_ERROR_CODE = 4006;
 exports.JWT_ERROR_REASON = 'token:';
+// Set by the document server in the tokens it signs for requests to other services (outbox).
+// The document server never accepts a token that carries it.
+exports.JWT_PURPOSE_CLAIM = 'eo_purpose';
+exports.JWT_PURPOSE_OUTBOX = 'outbox';
 exports.DROP_CODE = 4007;
 exports.DROP_REASON = 'drop';
 exports.UPDATE_VERSION_CODE = 4008;
