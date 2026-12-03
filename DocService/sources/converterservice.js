@@ -739,7 +739,7 @@ function getConverterHtmlHandler(req, res) {
       }
       const token = req.query['token'];
       if (tenTokenEnableBrowser || token) {
-        const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.Browser);
+        const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.WopiConvert);
         if (checkJwtRes.decoded) {
           docId = checkJwtRes.decoded.docId;
         } else {

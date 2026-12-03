@@ -1181,7 +1181,7 @@ async function saveRelativeFromChanges(ctx, conn, responseKey, data) {
   let forceSaveRes;
   if (tenTokenEnableBrowser || token) {
     docId = null;
-    const checkJwtRes = await checkJwt(ctx, token, commonDefines.c_oAscSecretType.Browser);
+    const checkJwtRes = await checkJwt(ctx, token, commonDefines.c_oAscSecretType.Browser, true);
     if (checkJwtRes.decoded) {
       docId = checkJwtRes.decoded.key;
     } else {
@@ -1598,27 +1598,41 @@ function createSaveTimer(ctx, docId, opt_userId, opt_userIndex, opt_userLcid, op
   });
 }
 
-function checkJwt(ctx, token, type) {
+function* verifyJwtByType(ctx, token, type, verifyOptions) {
+  const secret = yield tenantManager.getTenantSecret(ctx, type);
+  if (undefined == secret) {
+    ctx.logger.warn('empty secret: token = %s', token);
+  }
+  try {
+    return {decoded: jwt.verify(token, utils.getJwtHsKey(secret), verifyOptions), err: null};
+  } catch (err) {
+    return {decoded: null, err};
+  }
+}
+/**
+ * Verifies a token with the key of the given type.
+ * @param {operationContext} ctx
+ * @param {string} token
+ * @param {number} type c_oAscSecretType of the expected token
+ * @param {boolean} [opt_allowWopi] also accept a token the document server signed for a WOPI editor;
+ * res.isWopi tells which one it was
+ */
+function checkJwt(ctx, token, type, opt_allowWopi) {
   return co(function* () {
     const tenTokenVerifyOptions = ctx.getCfg('services.CoAuthoring.token.verifyOptions', cfgTokenVerifyOptions);
 
-    const res = {decoded: null, description: null, code: null, token};
-    const secret = yield tenantManager.getTenantSecret(ctx, type);
-    if (undefined == secret) {
-      ctx.logger.warn('empty secret: token = %s', token);
-    }
-    try {
-      const decoded = jwt.verify(token, utils.getJwtHsKey(secret), tenTokenVerifyOptions);
-      if (decoded && 'object' === typeof decoded && undefined !== decoded[constants.JWT_PURPOSE_CLAIM]) {
-        //the document server signed this token for a request to another service
-        ctx.logger.warn('checkJwt error: token for outgoing requests is not accepted: token = %s', token);
-        res.code = constants.JWT_ERROR_CODE;
-        res.description = constants.JWT_ERROR_REASON + 'token not accepted here';
-      } else {
-        res.decoded = decoded;
-        ctx.logger.debug('checkJwt success: decoded = %j', res.decoded);
+    const res = {decoded: null, description: null, code: null, token, isWopi: false};
+    let verifyRes = yield* verifyJwtByType(ctx, token, type, tenTokenVerifyOptions);
+    if (verifyRes.err && opt_allowWopi && 'TokenExpiredError' !== verifyRes.err.name) {
+      const wopiRes = yield* verifyJwtByType(ctx, token, commonDefines.c_oAscSecretType.Wopi, tenTokenVerifyOptions);
+      if (!wopiRes.err || 'TokenExpiredError' === wopiRes.err.name) {
+        verifyRes = wopiRes;
+        res.isWopi = !wopiRes.err;
       }
-    } catch (err) {
+    }
+    const err = verifyRes.err;
+    const decoded = verifyRes.decoded;
+    if (err) {
       ctx.logger.warn('checkJwt error: name = %s message = %s token = %s', err.name, err.message, token);
       if ('TokenExpiredError' === err.name) {
         res.code = constants.JWT_EXPIRED_CODE;
@@ -1627,11 +1641,20 @@ function checkJwt(ctx, token, type) {
         res.code = constants.JWT_ERROR_CODE;
         res.description = constants.JWT_ERROR_REASON + err.message;
       }
+    } else if (decoded && 'object' === typeof decoded && undefined !== decoded[constants.JWT_PURPOSE_CLAIM]) {
+      //the document server signed this token for a request to another service
+      ctx.logger.warn('checkJwt error: token for outgoing requests is not accepted: token = %s', token);
+      res.code = constants.JWT_ERROR_CODE;
+      res.description = constants.JWT_ERROR_REASON + 'token not accepted here';
+      res.isWopi = false;
+    } else {
+      res.decoded = decoded;
+      ctx.logger.debug('checkJwt success: decoded = %j', res.decoded);
     }
     return res;
   });
 }
-function checkJwtHeader(ctx, req, opt_header, opt_prefix, opt_secretType) {
+function checkJwtHeader(ctx, req, opt_header, opt_prefix, opt_secretType, opt_allowWopi) {
   return co(function* () {
     const tenTokenInboxHeader = ctx.getCfg('services.CoAuthoring.token.inbox.header', cfgTokenInboxHeader);
     const tenTokenInboxPrefix = ctx.getCfg('services.CoAuthoring.token.inbox.prefix', cfgTokenInboxPrefix);
@@ -1642,19 +1665,19 @@ function checkJwtHeader(ctx, req, opt_header, opt_prefix, opt_secretType) {
     const authorization = req.get(header);
     if (authorization && authorization.startsWith(prefix)) {
       const token = authorization.substring(prefix.length);
-      return yield checkJwt(ctx, token, secretType);
+      return yield checkJwt(ctx, token, secretType, opt_allowWopi);
     }
     return null;
   });
 }
-function getRequestParams(ctx, req, _opt_isNotInBody) {
+function getRequestParams(ctx, req, _opt_isNotInBody, opt_allowWopi) {
   return co(function* () {
     const tenTokenEnableRequestInbox = ctx.getCfg('services.CoAuthoring.token.enable.request.inbox', cfgTokenEnableRequestInbox);
     const tenTokenRequiredParams = ctx.getCfg('services.CoAuthoring.server.tokenRequiredParams', cfgTokenRequiredParams);
     const tenTokenInboxHeader = ctx.getCfg('services.CoAuthoring.token.inbox.header', cfgTokenInboxHeader);
     const tenTokenInboxPrefix = ctx.getCfg('services.CoAuthoring.token.inbox.prefix', cfgTokenInboxPrefix);
 
-    const res = {code: constants.NO_ERROR, description: '', isDecoded: false, params: undefined};
+    const res = {code: constants.NO_ERROR, description: '', isDecoded: false, isWopi: false, params: undefined};
     if (req.body && Buffer.isBuffer(req.body) && req.body.length > 0) {
       try {
         res.params = JSON.parse(req.body.toString('utf8'));
@@ -1672,14 +1695,15 @@ function getRequestParams(ctx, req, _opt_isNotInBody) {
       res.code = constants.VKEY;
       let checkJwtRes;
       if (res.params.token) {
-        checkJwtRes = yield checkJwt(ctx, res.params.token, commonDefines.c_oAscSecretType.Inbox);
+        checkJwtRes = yield checkJwt(ctx, res.params.token, commonDefines.c_oAscSecretType.Inbox, opt_allowWopi);
       } else {
-        checkJwtRes = yield checkJwtHeader(ctx, req);
+        checkJwtRes = yield checkJwtHeader(ctx, req, undefined, undefined, undefined, opt_allowWopi);
       }
       if (checkJwtRes) {
         if (checkJwtRes.decoded) {
           res.code = constants.NO_ERROR;
           res.isDecoded = true;
+          res.isWopi = checkJwtRes.isWopi;
           if (tenTokenRequiredParams) {
             res.params = {};
           }
@@ -1847,7 +1871,7 @@ exports.install = function (server, app, callbackFunction) {
         const token = handshake?.auth?.session || handshake?.auth?.token;
         if (tenTokenEnableBrowser || token) {
           const secretType = handshake?.auth?.session ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
-          checkJwtRes = yield checkJwt(ctx, token, secretType);
+          checkJwtRes = yield checkJwt(ctx, token, secretType, commonDefines.c_oAscSecretType.Browser === secretType);
           if (!checkJwtRes.decoded) {
             res = new Error('not authorized');
             res.data = {code: checkJwtRes.code, description: checkJwtRes.description};
@@ -2782,7 +2806,7 @@ exports.install = function (server, app, callbackFunction) {
     }
 
     //todo make required fields
-    if (decoded.url || decoded.payload || (decoded.key && !wopiClient.isWopiJwtToken(decoded))) {
+    if (decoded.url || decoded.payload || decoded.key) {
       ctx.logger.warn('fillDataFromJwt token has invalid format');
       res = false;
     }
@@ -2830,12 +2854,13 @@ exports.install = function (server, app, callbackFunction) {
       const token = data.jwtSession || data.jwtOpen;
       if (tenTokenEnableBrowser || token) {
         const secretType = data.jwtSession ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
-        const checkJwtRes = yield checkJwt(ctx, token, secretType);
+        const checkJwtRes = yield checkJwt(ctx, token, secretType, commonDefines.c_oAscSecretType.Browser === secretType);
         if (checkJwtRes.decoded) {
           isDecoded = true;
           const decoded = checkJwtRes.decoded;
           let fillDataFromJwtRes = false;
-          if (wopiClient.isWopiJwtToken(decoded)) {
+          //wopi handling is decided by the key that verified the token
+          if (checkJwtRes.isWopi && wopiClient.isWopiJwtToken(decoded)) {
             //wopi
             fillDataFromJwtRes = fillDataFromWopiJwt(decoded, data);
           } else if (decoded.editorConfig && undefined !== decoded.editorConfig.ds_sessionTimeConnect) {

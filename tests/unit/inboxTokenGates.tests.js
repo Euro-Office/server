@@ -18,6 +18,7 @@ const wopiUtils = require('../../DocService/sources/wopiUtils');
 const INBOX_SECRET = 'inbox-secret-for-tests';
 const SESSION_SECRET = 'session-secret-for-tests';
 const OUTBOX_SECRET = 'outbox-secret-for-tests';
+const WOPI_SECRET = 'wopi-secret-for-tests';
 const ctx = operationContext.global;
 
 // Signs a token as the integration does. Tokens the document server signs for its own outgoing requests
@@ -72,6 +73,8 @@ function mockConfig(overrides = {}) {
         return SESSION_SECRET;
       case commonDefines.c_oAscSecretType.Outbox:
         return OUTBOX_SECRET;
+      case commonDefines.c_oAscSecretType.Wopi:
+        return WOPI_SECRET;
       default:
         return INBOX_SECRET;
     }
@@ -194,17 +197,29 @@ describe('downloadFile trust decisions', () => {
     expect(downloadUrlPromise).not.toHaveBeenCalled();
   });
 
-  test('WOPI fileInfo from a verified token is used', async () => {
+  test('WOPI fileInfo from a token signed with the WOPI key is used', async () => {
     setup();
     const fileInfo = {BaseFileName: 'a.docx', Size: 1, FileUrl: 'https://wopi.example/f'};
     const userAuth = {wopiSrc: 'https://wopi.example/wopi/files/1', access_token: 't'};
     jest.spyOn(wopiUtils, 'getWopiFileUrl').mockResolvedValue({url: 'https://wopi.example/f', headers: {}});
     jest.spyOn(wopiClient, 'checkIpFilter').mockResolvedValue(0);
-    await download({token: sign({fileInfo, userAuth})});
+    await download({token: sign({fileInfo, userAuth}, WOPI_SECRET)});
     expect(downloadUrlPromise).toHaveBeenCalledTimes(1);
     const [, url, , , , isInJwtToken] = downloadUrlPromise.mock.calls[0];
     expect(url).toBe('https://wopi.example/f');
     expect(isInJwtToken).toBe(true);
+  });
+
+  test('WOPI fileInfo from a token signed with the configured secret answers 403', async () => {
+    setup();
+    const getWopiFileUrl = jest.spyOn(wopiUtils, 'getWopiFileUrl');
+    const checkIpFilter = jest.spyOn(wopiClient, 'checkIpFilter');
+    const fileInfo = {BaseFileName: 'a.docx', Size: 1, FileUrl: 'https://wopi.example/f'};
+    const res = await download({token: sign({fileInfo, userAuth: {}})});
+    expect(res.sendStatus).toHaveBeenCalledWith(403);
+    expect(getWopiFileUrl).not.toHaveBeenCalled();
+    expect(checkIpFilter).not.toHaveBeenCalled();
+    expect(downloadUrlPromise).not.toHaveBeenCalled();
   });
 
   test('forged token is refused', async () => {

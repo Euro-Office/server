@@ -157,8 +157,9 @@ async function replaceTenantConfig(ctx, config) {
 }
 
 /**
- * Derives the key for tokens the document server signs and verifies only itself (purpose "session"),
- * so these tokens and tokens from the integration use different keys even when the configured secrets are equal.
+ * Derives the key for tokens the document server signs and verifies only itself (purposes "session",
+ * "wopi" and "wopi-convert"), so these tokens and tokens from the integration use different keys even when
+ * the configured secrets are equal.
  * @param {string|Buffer|undefined} secret configured secret
  * @param {string} purpose what the derived key is used for
  * @returns {string|undefined} hex encoded key, or the input when it is empty
@@ -175,11 +176,16 @@ function deriveSecret(secret, purpose) {
 
 function getTenantSecret(ctx, type) {
   return co(function* () {
-    const secret = yield getConfiguredTenantSecret(ctx, type);
-    if (commonDefines.c_oAscSecretType.Session === type) {
-      return deriveSecret(secret, 'session');
+    switch (type) {
+      case commonDefines.c_oAscSecretType.Session:
+        return deriveSecret(yield getConfiguredTenantSecret(ctx, type), 'session');
+      case commonDefines.c_oAscSecretType.Wopi:
+        return deriveSecret(yield getConfiguredTenantSecret(ctx, commonDefines.c_oAscSecretType.Browser), 'wopi');
+      case commonDefines.c_oAscSecretType.WopiConvert:
+        return deriveSecret(yield getConfiguredTenantSecret(ctx, commonDefines.c_oAscSecretType.Browser), 'wopi-convert');
+      default:
+        return yield getConfiguredTenantSecret(ctx, type);
     }
-    return secret;
   });
 }
 
