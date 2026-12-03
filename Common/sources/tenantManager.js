@@ -33,6 +33,7 @@ const commonDefines = require('./../../Common/sources/commondefines');
 const utils = require('./../../Common/sources/utils');
 const {readFile, readdir, writeFile} = require('fs/promises');
 const path = require('path');
+const crypto = require('crypto');
 
 const cfgTenantsBaseDomain = config.get('tenants.baseDomain');
 const cfgTenantsBaseDir = config.get('tenants.baseDir');
@@ -155,7 +156,34 @@ async function replaceTenantConfig(ctx, config) {
   return config;
 }
 
+/**
+ * Derives the key for tokens the document server signs and verifies only itself (purpose "session"),
+ * so these tokens and tokens from the integration use different keys even when the configured secrets are equal.
+ * @param {string|Buffer|undefined} secret configured secret
+ * @param {string} purpose what the derived key is used for
+ * @returns {string|undefined} hex encoded key, or the input when it is empty
+ */
+function deriveSecret(secret, purpose) {
+  if (null == secret || 0 === secret.length) {
+    return secret;
+  }
+  return crypto
+    .createHmac('sha256', secret)
+    .update('eurooffice:' + purpose)
+    .digest('hex');
+}
+
 function getTenantSecret(ctx, type) {
+  return co(function* () {
+    const secret = yield getConfiguredTenantSecret(ctx, type);
+    if (commonDefines.c_oAscSecretType.Session === type) {
+      return deriveSecret(secret, 'session');
+    }
+    return secret;
+  });
+}
+
+function getConfiguredTenantSecret(ctx, type) {
   return co(function* () {
     let cfgTenant;
     //check config
@@ -423,6 +451,7 @@ exports.getTenantByRequest = getTenantByRequest;
 exports.getTenantPathPrefix = getTenantPathPrefix;
 exports.getTenantConfig = getTenantConfig;
 exports.getTenantSecret = getTenantSecret;
+exports.deriveSecret = deriveSecret;
 exports.getTenantLicense = getTenantLicense;
 exports.getServerLicense = getServerLicense;
 exports.setDefLicense = setDefLicense;
