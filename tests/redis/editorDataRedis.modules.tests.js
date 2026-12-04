@@ -1,14 +1,6 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2025
- *
- * This program is a free software product. It can be redistributed and/or
- * modified under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation.
- */
-
-/*
- * SPDX-FileCopyrightText: Euro-Office contributors
- * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ * SPDX-FileCopyrightText: 2026 Euro-Office contributors
+ * SPDX-License-Identifier: AGPL-3.0-only
  */
 
 'use strict';
