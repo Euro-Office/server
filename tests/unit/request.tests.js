@@ -5,6 +5,7 @@ const http = require('http');
 const express = require('express');
 const operationContext = require('../../Common/sources/operationContext');
 const utils = require('../../Common/sources/utils');
+const commonDefines = require('../../Common/sources/commondefines');
 
 // Create operation context for tests
 const ctx = new operationContext.Context();
@@ -28,7 +29,6 @@ function createMockContext(overrides = {}) {
         case 'services.CoAuthoring.requestDefaults':
           return {
             headers: {
-              'User-Agent': 'Node.js/6.13',
               Connection: 'Keep-Alive'
             },
             decompress: true,
@@ -404,6 +404,22 @@ describe('HTTP Request Unit Tests', () => {
       expect(responseBody.part3).toBe('third part');
       expect(responseBody.part4).toBe('Final part');
     });
+  });
+
+  test('sends the product name and version as User-Agent', async () => {
+    const expected = `Euro-Office-DocumentServer/${commonDefines.buildVersion}.${commonDefines.buildNumber}`;
+    const mockCtx = createMockContext();
+    const timeout = {wholeCycle: '5s', connectionAndInactivity: '3s'};
+
+    const download = await utils.downloadUrlPromise(mockCtx, `${BASE_URL}/api/mirror`, timeout, 1024 * 1024, null, false);
+    const post = await utils.postRequestPromise(mockCtx, `${BASE_URL}/api/mirror`, '{}', null, 2, timeout, null, false, {
+      'Content-Type': 'application/json'
+    });
+    const request = await utils.httpRequest(mockCtx, 'GET', `${BASE_URL}/api/mirror`, null, null, timeout);
+
+    expect(JSON.parse(download.body).headers['user-agent']).toBe(expected);
+    expect(post.response.body.headers['user-agent']).toBe(expected);
+    expect(JSON.parse(await buffer(request.stream)).headers['user-agent']).toBe(expected);
   });
 
   describe('downloadUrlPromise', () => {
