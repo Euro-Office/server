@@ -30,11 +30,6 @@
  *
  */
 
-/*
- * SPDX-FileCopyrightText: Euro-Office contributors
- * Modified by Euro-Office contributors, see MODIFICATIONS.txt
- */
-
 function ListView($el, options) {
     this._init = function() {
         var defaults = {

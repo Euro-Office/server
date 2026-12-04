@@ -30,11 +30,6 @@
  *
  */
 
-/*
- * SPDX-FileCopyrightText: Euro-Office contributors
- * Modified by Euro-Office contributors, see MODIFICATIONS.txt
- */
-
 var langCmbEl = document.getElementById('target-lang-cmb');
 var insertCmbEl = document.getElementById('insert-as-cmb');
 

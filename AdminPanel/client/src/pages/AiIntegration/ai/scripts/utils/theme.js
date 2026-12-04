@@ -30,11 +30,6 @@
  *
  */
 
-/*
- * SPDX-FileCopyrightText: Euro-Office contributors
- * Modified by Euro-Office contributors, see MODIFICATIONS.txt
- */
-
 function updateBodyThemeClasses(themeType, themeName) {
     var classes = document.body.className.split(' ');
     classes.forEach(function(className) {
