@@ -117,6 +117,15 @@ describe('aiProxyHandler proxyRequest (matched provider)', () => {
     jest.spyOn(docsCoServer, 'checkJwtHeader').mockResolvedValue({decoded: {document: {key: 'doc'}, editorConfig: {user: {id: 'user'}}}});
   }
 
+  test('a token that does not verify is refused before any egress', async () => {
+    mockContext({aiSettings: {providers: {p1: {url: 'https://api.example.com/v1', key: 'sk-server'}}}, 'aiSettings.allowBrowserProxy': false});
+    jest.spyOn(docsCoServer, 'checkJwtHeader').mockResolvedValue({decoded: null, code: 'jwt', description: 'invalid signature'});
+    const httpSpy = jest.spyOn(utils, 'httpRequest').mockResolvedValue({response: {status: 200, headers: {}}, stream: Readable.from([])});
+    const res = await postJson('/ai-proxy', {target: 'https://api.example.com/v1/chat', method: 'POST', headers: {}, data: '{}'});
+    expect(res.status).toBe(403);
+    expect(httpSpy).not.toHaveBeenCalled();
+  });
+
   test('path escape via ".." is rejected: no match, no key, no egress', async () => {
     mockContext({aiSettings: {providers: {p1: {url: 'https://api.example.com/v1', key: 'sk-server'}}}, 'aiSettings.allowBrowserProxy': false});
     mockAuthOk();
