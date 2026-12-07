@@ -102,9 +102,11 @@ describe('convertRequest task id', () => {
 
   test('requests with key keep conv_<key>_<format> and reuse the stored result', async () => {
     const params = {key: 'abc123', url: 'http://example.com/a.docx', filetype: 'docx', outputtype: 'pdf', async: true};
-    await convert(params);
+    const first = await convert(params);
     const repeated = await convert(params);
 
+    expect(first.err).toBe(constants.NO_ERROR);
+    expect(first.end).toBeFalsy();
     expect(queued).toEqual([`conv_abc123_${PDF}`]);
     expect(taskResult.addRandomKeyTask).not.toHaveBeenCalled();
     expect(repeated.err).toBe(constants.NO_ERROR);
