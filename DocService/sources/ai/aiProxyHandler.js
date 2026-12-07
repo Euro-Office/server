@@ -123,6 +123,10 @@ function isUnderProviderBase(baseUrl, normalizedTarget) {
   if (basePath === '/') {
     return true;
   }
+  // an encoded slash, backslash or dot survives normalization, and a provider or gateway that decodes it may route outside the base path
+  if (/%2f|%5c|%2e/i.test(target.pathname)) {
+    return false;
+  }
   if (target.pathname === basePath) {
     return true;
   }
