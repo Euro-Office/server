@@ -51,6 +51,17 @@ module.exports = function attachHousekeeping(EditorStat) {
     }
   };
 
+  // one key per tenant, so every node and a restart see the same WOPI host
+  EditorStat.prototype.getWopiPinnedHost = async function (ctx) {
+    return (await this._command(['GET', `${this._statBase(ctx)}wopiPinnedHost`])) ?? null;
+  };
+
+  EditorStat.prototype.setWopiPinnedHostNX = async function (ctx, origin) {
+    const key = `${this._statBase(ctx)}wopiPinnedHost`;
+    const created = 'OK' === (await this._command(['SET', key, origin, 'NX']));
+    return {origin: created ? origin : await this._command(['GET', key]), created};
+  };
+
   EditorStat.prototype.deleteKey = async function (key) {
     await this._command(['DEL', key]);
   };

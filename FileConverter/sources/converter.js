@@ -1280,7 +1280,8 @@ function* ExecuteTask(ctx, task) {
         let kind;
         let access_token;
         ({url, headers, kind, access_token} = yield wopiUtils.getWopiFileUrl(ctx, fileInfo, wopiParams.userAuth));
-        wopiResource = {kind, access_token};
+        // the converter never reads the pin store, it judges against the pin DocService put in the task
+        wopiResource = {kind, access_token, pinnedOrigin: wopiParams.pinnedOrigin ?? null};
       }
       if (wopiParams && !wopiUtils.isHttpScheme(url)) {
         // reject non-http(s) WOPI destinations before any egress

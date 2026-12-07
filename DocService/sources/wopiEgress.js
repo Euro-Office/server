@@ -46,6 +46,8 @@ const utils = require('./../../Common/sources/utils');
 const wopiUtils = require('./wopiUtils');
 
 const cfgWopiRequireIpFilterRule = config.get('wopi.requireIpFilterRule');
+const cfgWopiPinFirstHost = config.get('wopi.pinFirstHost');
+const cfgIpFilterRules = config.get('services.CoAuthoring.ipfilter.rules');
 const cfgIpFilterErrorCode = config.get('services.CoAuthoring.ipfilter.errorcode');
 const cfgRequestFilteringAgent = config.get('services.CoAuthoring.request-filtering-agent');
 
@@ -57,6 +59,66 @@ const HARD_DENY_ADDRESSES = toNormalizedAddressSet(['169.254.169.254', '100.100.
 // a rule that matches every destination can not stand as an admin decision about this host
 function isExplicitAllowRule(rule) {
   return true === rule?.allowed && 0 !== rule.address.replace(/[*.:]/g, '').length;
+}
+
+// The pin is read from the shared store at most once a minute per tenant, and a deleted key is noticed within that time.
+const PIN_CACHE_TTL_MS = 60 * 1000;
+const pinCache = new Map();
+
+// Without a rule naming a host, the first WOPI host that opens a document is the only one allowed; a rule switches pinning off but keeps the pin.
+function isPinningActive(ctx) {
+  if (!ctx.getCfg('wopi.requireIpFilterRule', cfgWopiRequireIpFilterRule) || !ctx.getCfg('wopi.pinFirstHost', cfgWopiPinFirstHost)) {
+    return false;
+  }
+  const rules = ctx.getCfg('services.CoAuthoring.ipfilter.rules', cfgIpFilterRules) || [];
+  return rules.every(rule => '*' === rule?.address);
+}
+// required on use: DocsCoServer loads this module, and it owns the shared editor store
+function getPinStore() {
+  return require('./DocsCoServer').editorStat;
+}
+async function getPinnedOrigin(ctx) {
+  const cached = pinCache.get(ctx.tenant);
+  if (cached && cached.expires > Date.now()) {
+    return cached.origin;
+  }
+  const origin = (await getPinStore().getWopiPinnedHost(ctx)) || null;
+  pinCache.set(ctx.tenant, {origin, expires: Date.now() + PIN_CACHE_TTL_MS});
+  return origin;
+}
+/**
+ * Pins the scheme, host and port of a WOPISrc whose CheckFileInfo succeeded, if no host is pinned yet.
+ *
+ * @param {Object} ctx - The operation context
+ * @param {string} uri - The WOPISrc of an opened document
+ * @returns {Promise<boolean>} true when this host is the allowed one (always true while pinning is not active)
+ */
+async function pinHost(ctx, uri) {
+  if (!isPinningActive(ctx)) {
+    return true;
+  }
+  const origin = new URL(uri).origin;
+  const res = await getPinStore().setWopiPinnedHostNX(ctx, origin);
+  pinCache.set(ctx.tenant, {origin: res.origin, expires: Date.now() + PIN_CACHE_TTL_MS});
+  if (res.created) {
+    ctx.logger.warn(
+      'wopi egress pinned the first WOPI host %s: no other host is allowed. Add a services.CoAuthoring.ipfilter.rules entry naming your WOPI host, which switches pinning off; only deleting the {stat:<tenant>}:wopiPinnedHost key of the Redis editor store, or a restart with the memory store, resets the pin',
+      origin
+    );
+  }
+  return res.origin === origin;
+}
+/**
+ * Hands the converter the pin DocService decided on, because the converter has no pin store of its own.
+ *
+ * @param {Object} ctx - The operation context
+ * @param {Object} cmd - The command of a task about to be queued
+ */
+async function attachPinnedOrigin(ctx, cmd) {
+  const wopiParams = cmd?.getWopiParams();
+  if (wopiParams && ctx?.getCfg && isPinningActive(ctx)) {
+    wopiParams.pinnedOrigin = await getPinnedOrigin(ctx);
+  }
 }
 
 // a refusal is reported the same way whatever the operation was, so no caller has to pre-check the destination itself
@@ -107,7 +169,7 @@ function toNormalizedAddressSet(addresses) {
  * @param {string} uri - The destination to judge
  * @returns {Promise<{status: number, filterAllowIPs: Array<string>|undefined}>} 0 and the addresses to lift, or an error code
  */
-function evaluateDestination(ctx, uri) {
+function evaluateDestination(ctx, uri, {mayPin = false, pinnedOrigin} = {}) {
   return co(function* () {
     if (!wopiUtils.isHttpScheme(uri)) {
       ctx.logger.warn('wopi egress unsupported scheme: url = %s', uri);
@@ -122,6 +184,17 @@ function evaluateDestination(ctx, uri) {
       ctx.logger.warn('wopi egress refuses %s: %s', hostname, reason);
       return {status: tenIpFilterErrorCode, filterAllowIPs: undefined};
     };
+    // while a pin can stand in for a rule, the pinned host is allowed, and before the first pin only a request that may pin
+    let allowedByPin = false;
+    if (tenRequireIpFilterRule && isPinningActive(ctx)) {
+      // a caller without the store, like the converter, passes the pin it was handed (null for none)
+      const pinned = undefined === pinnedOrigin ? yield getPinnedOrigin(ctx) : pinnedOrigin;
+      const origin = new URL(uri).origin;
+      if (pinned && pinned !== origin) {
+        return refuse(`it is not the pinned WOPI host ${pinned}, add a services.CoAuthoring.ipfilter.rules entry for it`);
+      }
+      allowedByPin = pinned ? true : mayPin;
+    }
     let answer;
     try {
       answer = yield utils.dnsLookup(hostname, {all: true});
@@ -151,11 +224,12 @@ function evaluateDestination(ctx, uri) {
         return refuse(`address ${info.normalized} is denied by services.CoAuthoring.ipfilter.rules`);
       }
       // a wopi source is attacker-supplied, so every address needs a rule naming it, public ones included
-      if (tenRequireIpFilterRule && !isExplicitAllowRule(rule.matchedRule)) {
+      const named = isExplicitAllowRule(rule.matchedRule);
+      if (tenRequireIpFilterRule && !named && !allowedByPin) {
         return refuse(`address ${info.normalized} is not named by services.CoAuthoring.ipfilter.rules, add a rule for it`);
       }
-      // only the non-public addresses need lifting, the public ones pass the network filter on their own
-      if (!info.isPublic) {
+      // only the non-public addresses need lifting, the public ones pass the network filter on their own; a pin never lifts
+      if (!info.isPublic && (named || !tenRequireIpFilterRule)) {
         lift.push(info.normalized);
       }
     }
@@ -193,11 +267,13 @@ function remainingTimeout(timeout, deadline) {
  * @param {Object} opts - Request options passed on to downloadUrlPromise
  * @param {string} [opts.kind] - Which WOPI resource this is: `checkFileInfo`, `contents`, `fileUrl` or `templateSource`
  * @param {string} [opts.access_token] - Token of a signed resource, re-applied per hop according to `kind`
+ * @param {boolean} [opts.mayPin] - The request opens a document with an access token, so its host may become the pinned one
+ * @param {string|null} [opts.pinnedOrigin] - The pin to judge against instead of reading the store
  * @returns {Promise<*>} whatever downloadUrlPromise resolves to for the final hop
  * @throws {Error} when the destination or a hop is refused, the chain loops, or the whole operation runs out of time
  */
-async function download(ctx, uri, {kind, access_token, headers, timeout, ...rest} = {}) {
-  const first = await evaluateDestination(ctx, uri);
+async function download(ctx, uri, {kind, access_token, headers, timeout, mayPin, pinnedOrigin, ...rest} = {}) {
+  const first = await evaluateDestination(ctx, uri, {mayPin, pinnedOrigin});
   if (0 !== first.status) {
     throw destinationError(uri, first.status);
   }
@@ -244,7 +320,8 @@ async function download(ctx, uri, {kind, access_token, headers, timeout, ...rest
     }
     seen.add(next.toString());
     const target = hopUri(kind, next, access_token);
-    const policy = await evaluateDestination(ctx, target);
+    // a hop on the same scheme, host and port is the same WOPI host, so it may pin like the first request
+    const policy = await evaluateDestination(ctx, target, {mayPin: mayPin && credentialOrigin === next.origin, pinnedOrigin});
     if (0 !== policy.status) {
       throw new Error(`WOPI redirect refused: ${next.hostname} is not an allowed destination`);
     }
@@ -282,6 +359,8 @@ async function post(ctx, uri, opts = {}) {
 
 module.exports = {
   evaluateDestination,
+  pinHost,
+  attachPinnedOrigin,
   download,
   post
 };

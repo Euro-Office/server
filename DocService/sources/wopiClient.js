@@ -767,7 +767,7 @@ function getEditorHtml(req, res) {
         forcedViewMode: false
       });
 
-      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, access_token, sc);
+      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, access_token, sc, true);
       params.fileInfo = fileInfo;
       if (!fileInfo || fileInfo.error) {
         if (fileInfo?.error) params.statusCode = fileInfo.statusCode;
@@ -858,7 +858,7 @@ function getConverterHtml(req, res) {
         return;
       }
 
-      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, access_token);
+      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, access_token, undefined, true);
       if (!fileInfo || fileInfo.error) {
         return;
       }
@@ -1071,11 +1071,12 @@ async function refreshFile(ctx, wopiParams, baseUrl) {
  * @param {string} wopiSrc - The WOPI source URL
  * @param {string} access_token - Access token
  * @param {string} opt_sc - Optional session context
+ * @param {boolean} opt_mayPin - The request opens a document, so the WOPI host may be pinned (see wopiEgress.pinHost)
  * @returns {Promise<Object>} File info object or error object
  *   - Success: File info object with properties
  *   - Error: {error: true, statusCode: 401|404|500}
  */
-async function checkFileInfo(ctx, wopiSrc, access_token, opt_sc) {
+async function checkFileInfo(ctx, wopiSrc, access_token, opt_sc, opt_mayPin) {
   try {
     ctx.logger.info('wopi checkFileInfo start');
     const tenDownloadTimeout = ctx.getCfg('FileConverter.converter.downloadTimeout', cfgDownloadTimeout);
@@ -1083,7 +1084,9 @@ async function checkFileInfo(ctx, wopiSrc, access_token, opt_sc) {
     const headers = opt_sc ? {'X-WOPI-SessionContext': opt_sc} : {};
     await wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
     ctx.logger.debug('wopi GET request uri=%s headers=%j', uri, headers);
-    const getRes = await wopiEgress.download(ctx, uri, {timeout: tenDownloadTimeout, headers, kind: 'checkFileInfo', access_token});
+    // only a launch that carries an access token may pin, and only once its host answered CheckFileInfo
+    const mayPin = !!opt_mayPin && !!access_token;
+    const getRes = await wopiEgress.download(ctx, uri, {timeout: tenDownloadTimeout, headers, kind: 'checkFileInfo', access_token, mayPin});
     let redirectedWopiSrc;
     if (getRes.wopiFinalUri !== uri) {
       const rUrl = new URL(getRes.wopiFinalUri);
@@ -1092,7 +1095,12 @@ async function checkFileInfo(ctx, wopiSrc, access_token, opt_sc) {
       ctx.logger.info('wopi checkFileInfo redirect: %s -> %s', wopiSrc, redirectedWopiSrc);
     }
     ctx.logger.debug('wopi checkFileInfo headers=%j body=%s', getRes.response.headers, getRes.body);
-    return {fileInfo: JSON.parse(getRes.body), redirectedWopiSrc};
+    const fileInfo = JSON.parse(getRes.body);
+    if (mayPin && !(await wopiEgress.pinHost(ctx, wopiSrc))) {
+      ctx.logger.warn('wopi checkFileInfo: another WOPI host was pinned first, %s is refused', new URL(wopiSrc).origin);
+      return {fileInfo: {error: true, statusCode: 403}};
+    }
+    return {fileInfo, redirectedWopiSrc};
   } catch (err) {
     ctx.logger.error('wopi checkFileInfo error status=%d (%s):', err.statusCode, getWopiErrorMessage(err.statusCode), err);
     return {fileInfo: {error: true, statusCode: err.statusCode}};

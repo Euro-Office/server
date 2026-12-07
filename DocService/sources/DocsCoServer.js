@@ -104,6 +104,7 @@ const gc = require('./gc');
 const shutdown = require('./shutdown');
 const pubsubService = require('./pubsubRabbitMQ');
 const wopiClient = require('./wopiClient');
+const wopiEgress = require('./wopiEgress');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
 const operationContext = require('./../../Common/sources/operationContext');
 const tenantManager = require('./../../Common/sources/tenantManager');
@@ -731,6 +732,7 @@ async function publish(ctx, data, optDocId, optUserId, opt_pubsub) {
   return needPublish;
 }
 function* addTask(data, priority, opt_queue, opt_expiration) {
+  yield wopiEgress.attachPinnedOrigin(data.getCtx(), data.getCmd());
   const realQueue = opt_queue ? opt_queue : queue;
   yield realQueue.addTask(data, priority, opt_expiration);
 }
