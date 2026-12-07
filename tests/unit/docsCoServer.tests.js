@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 const {afterEach, describe, expect, jest, test} = require('@jest/globals');
 const utils = require('../../Common/sources/utils');
 const commonDefines = require('../../Common/sources/commondefines');

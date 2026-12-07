@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 // Sink-level guards for the two browser sinks that are reachable over HTTP: a signed but empty token
 // must be refused before anything is read, written, enqueued or fetched. A minimal in-process Express
 // app binds the real handlers; the boundaries are spied on so a side effect is a test failure.

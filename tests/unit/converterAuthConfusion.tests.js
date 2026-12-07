@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 // Wire-level token-confusion test: a browser-typed JWT replayed on /docbuilder, /converter and their
 // from-file twins must be rejected with the legacy auth error -8. Auth failure short-circuits before
 // storage/x2t/queue, so no boundary is mocked. A minimal in-process Express app binds the real
