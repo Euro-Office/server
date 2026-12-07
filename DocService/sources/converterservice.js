@@ -304,14 +304,8 @@ function convertRequest(req, res, isJson) {
         }
       }
       //todo use hash of params as id
-      let docId;
-      if (params.key) {
-        docId = 'conv_' + params.key + '_' + outputFormat;
-      } else {
-        const task = yield* taskResult.addRandomKeyTask(ctx, undefined, 'conv_', 8);
-        docId = task.key;
-        ctx.setDocId(docId);
-      }
+      //requests without key get a random id right before the conversion starts
+      let docId = params.key ? 'conv_' + params.key + '_' + outputFormat : undefined;
       const cmd = new commonDefines.InputCommand();
       cmd.setCommand('conv');
       cmd.setUrl(params.url);
@@ -421,7 +415,18 @@ function convertRequest(req, res, isJson) {
         );
         async = false;
       }
+      if (async && !params.key) {
+        //the response carries no task id, so the result of such a request could never be fetched later
+        ctx.logger.warn('convertRequest set async=false: a request without key cannot be polled');
+        async = false;
+      }
       if (constants.AVS_OFFICESTUDIO_FILE_UNKNOWN !== cmd.getOutputFormat()) {
+        if (!params.key) {
+          const task = yield* taskResult.addRandomKeyTask(ctx, undefined, 'conv_', 8);
+          docId = task.key;
+          ctx.setDocId(docId);
+          cmd.setDocId(docId);
+        }
         const fileTo = constants.OUTPUT_NAME + '.' + outputExt;
         const status = yield* convertByCmd(ctx, cmd, async, fileTo, !params.key, undefined, undefined, undefined, true);
         if (status.end) {
