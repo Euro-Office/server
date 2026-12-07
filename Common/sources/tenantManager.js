@@ -43,7 +43,6 @@
 const config = require('config');
 const co = require('co');
 const NodeCache = require('node-cache');
-const constants = require('./../../Common/sources/constants');
 const commonDefines = require('./../../Common/sources/commondefines');
 const utils = require('./../../Common/sources/utils');
 const {readFile, readdir, writeFile} = require('fs/promises');
@@ -52,7 +51,6 @@ const path = require('path');
 const cfgTenantsBaseDomain = config.get('tenants.baseDomain');
 const cfgTenantsBaseDir = config.get('tenants.baseDir');
 const cfgTenantsFilenameSecret = config.get('tenants.filenameSecret');
-const cfgTenantsFilenameLicense = config.get('tenants.filenameLicense');
 const cfgTenantsFilenameConfig = config.get('tenants.filenameConfig');
 const cfgTenantsDefaultTenant = config.get('tenants.defaultTenant');
 const cfgTenantsCache = config.util.cloneDeep(config.get('tenants.cache'));
@@ -63,8 +61,6 @@ const cfgSecretSession = config.get('services.CoAuthoring.secret.session');
 let licenseInfo;
 let licenseOriginal;
 let licenseTuple; //to avoid array creating in getTenantLicense
-
-const c_LM = constants.LICENSE_MODE;
 
 const nodeCache = new NodeCache(cfgTenantsCache);
 
@@ -240,85 +236,12 @@ function setDefLicense(data, original) {
   licenseOriginal = original;
   licenseTuple = [licenseInfo, licenseOriginal];
 }
-//todo move to license file?
-function fixTenantLicense(ctx, licenseInfo, licenseInfoTenant) {
-  const errors = [];
-  //bitwise
-  if (0 !== (licenseInfo.mode & c_LM.Limited) && 0 === (licenseInfoTenant.mode & c_LM.Limited)) {
-    licenseInfoTenant.mode |= c_LM.Limited;
-    errors.push('timelimited');
-  }
-  if (0 !== (licenseInfo.mode & c_LM.Trial) && 0 === (licenseInfoTenant.mode & c_LM.Trial)) {
-    licenseInfoTenant.mode |= c_LM.Trial;
-    errors.push('trial');
-  }
-  if (0 !== (licenseInfo.mode & c_LM.Developer) && 0 === (licenseInfoTenant.mode & c_LM.Developer)) {
-    licenseInfoTenant.mode |= c_LM.Developer;
-    errors.push('developer');
-  }
-  //can not turn on
-  const flags = ['branding', 'customization'];
-  flags.forEach(flag => {
-    if (!licenseInfo[flag] && licenseInfoTenant[flag]) {
-      licenseInfoTenant[flag] = licenseInfo[flag];
-      errors.push(flag);
-    }
-  });
-  if (!licenseInfo.advancedApi && licenseInfoTenant.advancedApi) {
-    licenseInfoTenant.advancedApi = licenseInfo.advancedApi;
-    errors.push('advanced_api');
-  }
-  //can not up limits
-  // if (licenseInfo.connections < licenseInfoTenant.connections) {
-  //   licenseInfoTenant.connections = licenseInfo.connections;
-  //   errors.push('connections');
-  // }
-  // if (licenseInfo.connectionsView < licenseInfoTenant.connectionsView) {
-  //   licenseInfoTenant.connectionsView = licenseInfo.connectionsView;
-  //   errors.push('connections_view');
-  // }
-  // if (licenseInfo.usersCount < licenseInfoTenant.usersCount) {
-  //   licenseInfoTenant.usersCount = licenseInfo.usersCount;
-  //   errors.push('users_count');
-  // }
-  // if (licenseInfo.usersViewCount < licenseInfoTenant.usersViewCount) {
-  //   licenseInfoTenant.usersViewCount = licenseInfo.usersViewCount;
-  //   errors.push('users_view_count');
-  // }
-  if (licenseInfo.endDate && licenseInfoTenant.endDate && licenseInfo.endDate < licenseInfoTenant.endDate) {
-    licenseInfoTenant.endDate = licenseInfo.endDate;
-    errors.push('end_date');
-  }
-  if (errors.length > 0) {
-    ctx.logger.warn('fixTenantLicense not allowed to improve these license fields: %s', errors.join(', '));
-  }
-}
-
-async function getTenantLicense(ctx) {
-  let res = licenseTuple;
-  if (isMultitenantMode(ctx) && !isDefaultTenant(ctx)) {
-    //todo alias is deprecated. remove one year after 8.3
-    if (licenseInfo.multitenancy || licenseInfo.alias) {
-      const tenantPath = utils.removeIllegalCharacters(ctx.tenant);
-      const licensePath = path.join(cfgTenantsBaseDir, tenantPath, cfgTenantsFilenameLicense);
-      let licenseTupleTenant = nodeCache.get(licensePath);
-      if (licenseTupleTenant) {
-        ctx.logger.debug('getTenantLicense from cache');
-      } else {
-        licenseTupleTenant = await readLicenseTenant(ctx, licensePath, licenseInfo);
-        fixTenantLicense(ctx, licenseInfo, licenseTupleTenant[0]);
-        nodeCache.set(licensePath, licenseTupleTenant);
-        ctx.logger.debug('getTenantLicense from %s', licensePath);
-      }
-      res = licenseTupleTenant;
-    } else {
-      res = [...res];
-      res[0] = {...res[0]};
-      res.type = constants.LICENSE_RESULT.Error;
-      ctx.logger.error('getTenantLicense error: missing "multitenancy" or "alias" field');
-    }
-  }
-  return res;
+/**
+ * The license of the tenant in ctx. The open-source build has no per-tenant licenses, so every tenant
+ * gets the server license.
+ */
+async function getTenantLicense(_ctx) {
+  return licenseTuple;
 }
 function getServerLicense(_ctx) {
   return licenseInfo;
@@ -334,103 +257,6 @@ function setMultitenantMode(val) {
 function isDefaultTenant(ctx) {
   return ctx.tenant === cfgTenantsDefaultTenant;
 }
-//todo move to license file?
-async function readLicenseTenant(ctx, licenseFile, baseVerifiedLicense) {
-  const c_LR = constants.LICENSE_RESULT;
-  const c_LM = constants.LICENSE_MODE;
-  const res = {...baseVerifiedLicense};
-  let oLicense = null;
-  try {
-    const oFile = (await readFile(licenseFile)).toString();
-    res.hasLicense = true;
-    oLicense = JSON.parse(oFile);
-    //do not verify tenant signature. verify main lic signature.
-    //delete from object to keep signature secret
-    delete oLicense['signature'];
-    if (oLicense['start_date']) {
-      res.startDate = new Date(oLicense['start_date']);
-    }
-    const startDate = res.startDate;
-    if (oLicense['end_date']) {
-      res.endDate = new Date(oLicense['end_date']);
-    } else {
-      //spread copy do not copy date
-      res.endDate = new Date(res.endDate);
-    }
-
-    if (oLicense['customer_id']) {
-      res.customerId = oLicense['customer_id'];
-    }
-
-    if (oLicense['alias']) {
-      res.alias = oLicense['alias'];
-    }
-
-    if (oLicense['multitenancy']) {
-      res.multitenancy = oLicense['multitenancy'];
-    }
-
-    if (true === oLicense['timelimited']) {
-      res.mode |= c_LM.Limited;
-    }
-    if (Object.hasOwn(oLicense, 'trial')) {
-      res.mode |= true === oLicense['trial'] || 'true' === oLicense['trial'] || 'True' === oLicense['trial'] ? c_LM.Trial : c_LM.None; // Someone who likes to put json string instead of bool
-    }
-    if (true === oLicense['developer']) {
-      res.mode |= c_LM.Developer;
-    }
-    if (Object.hasOwn(oLicense, 'branding')) {
-      res.branding = true === oLicense['branding'] || 'true' === oLicense['branding'] || 'True' === oLicense['branding']; // Someone who likes to put json string instead of bool
-    }
-    if (Object.hasOwn(oLicense, 'customization')) {
-      res.customization = !!oLicense['customization'];
-    }
-    if (Object.hasOwn(oLicense, 'advanced_api')) {
-      res.advancedApi = !!oLicense['advanced_api'];
-    }
-    if (Object.hasOwn(oLicense, 'connections')) {
-      res.connections = oLicense['connections'] >> 0;
-    }
-    if (Object.hasOwn(oLicense, 'connections_view')) {
-      res.connectionsView = oLicense['connections_view'] >> 0;
-    }
-    if (Object.hasOwn(oLicense, 'users_count')) {
-      res.usersCount = oLicense['users_count'] >> 0;
-    }
-    if (Object.hasOwn(oLicense, 'users_view_count')) {
-      res.usersViewCount = oLicense['users_view_count'] >> 0;
-    }
-    if (Object.hasOwn(oLicense, 'users_expire')) {
-      res.usersExpire = Math.max(constants.LICENSE_EXPIRE_USERS_ONE_DAY, (oLicense['users_expire'] >> 0) * constants.LICENSE_EXPIRE_USERS_ONE_DAY);
-    }
-
-    // Read grace_days setting from license file if available
-    if (Object.hasOwn(oLicense, 'grace_days')) {
-      res.graceDays = Math.max(0, oLicense['grace_days'] >> 0);
-    }
-
-    //fully open-source build: a supplied license file is never expired or limited;
-    //only honor a future start_date as "not yet active"
-    const checkStartDate = new Date();
-    if (startDate > checkStartDate) {
-      res.type = c_LR.NotBefore;
-      ctx.logger.warn('License: License not active before start_date:%s.', startDate.toISOString());
-    } else {
-      res.type = c_LR.Success;
-    }
-  } catch (e) {
-    ctx.logger.warn(e);
-    res.count = 1;
-    res.connections = 0;
-    res.connectionsView = 0;
-    res.usersCount = 0;
-    res.usersViewCount = 0;
-    res.type = c_LR.Error;
-  }
-
-  return [res, oLicense];
-}
-
 exports.getAllTenants = getAllTenants;
 exports.getDefautTenant = getDefautTenant;
 exports.getTenantByConnection = getTenantByConnection;
