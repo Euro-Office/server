@@ -25,11 +25,6 @@ let randomCount;
 function addRow(key) {
   rows.set(key, {id: key, status: commonDefines.FileStatus.WaitQueue, last_open_date: new Date()});
 }
-function finishAll() {
-  for (const row of rows.values()) {
-    row.status = commonDefines.FileStatus.Ok;
-  }
-}
 async function convert(params) {
   jest.spyOn(docsCoServer, 'getRequestParams').mockResolvedValueOnce({code: constants.NO_ERROR, params});
   await converterService.convertJson({query: {}, headers: {}}, {});
@@ -59,32 +54,55 @@ beforeEach(() => {
   });
   jest.spyOn(docsCoServer, 'addTask').mockImplementation(function* (queueData) {
     yield Promise.resolve();
-    queued.push(queueData.getCmd().getDocId());
+    const docId = queueData.getCmd().getDocId();
+    queued.push(docId);
+    rows.get(docId).status = commonDefines.FileStatus.Ok;
   });
   jest.spyOn(storage, 'getSignedUrl').mockImplementation(async (ctx, baseUrl, path) => `signed/${path}`);
+  jest.spyOn(utils, 'sleep').mockResolvedValue();
   jest.spyOn(utils, 'getBaseUrlByRequest').mockReturnValue('http://ds');
   jest.spyOn(utils, 'fillResponse').mockImplementation((req, res, status) => responses.push(status));
 });
 
 describe('convertRequest task id', () => {
   test('requests without key get a random task id', async () => {
-    const first = await convert({url: 'http://example.com/a.docx', filetype: 'docx', outputtype: 'pdf', async: true});
-    finishAll();
-    const second = await convert({url: 'http://example.com/b.docx', filetype: 'docx', outputtype: 'pdf', async: true});
+    const first = await convert({url: 'http://example.com/a.docx', filetype: 'docx', outputtype: 'pdf'});
+    const second = await convert({url: 'http://example.com/b.docx', filetype: 'docx', outputtype: 'pdf'});
 
     expect(first.err).toBe(constants.NO_ERROR);
     expect(second.err).toBe(constants.NO_ERROR);
-    expect(queued).toHaveLength(2);
-    expect(queued[0]).not.toBe(queued[1]);
-    expect(queued.every(id => id.startsWith('conv_random'))).toBe(true);
-    expect(second.end).toBeFalsy();
-    expect(second.url).toBeUndefined();
+    expect(queued).toEqual(['conv_random1', 'conv_random2']);
+    expect(first.url).toBe('signed/conv_random1/output.pdf');
+    expect(second.url).toBe('signed/conv_random2/output.pdf');
+  });
+
+  test('requests without key are converted synchronously even with async', async () => {
+    const status = await convert({url: 'http://example.com/a.docx', filetype: 'docx', outputtype: 'pdf', async: true});
+
+    expect(queued).toEqual(['conv_random1']);
+    expect(status.err).toBe(constants.NO_ERROR);
+    expect(status.end).toBe(true);
+    expect(status.url).toBe('signed/conv_random1/output.pdf');
+  });
+
+  test('rejected requests without key create no task', async () => {
+    const tooLong = 'p'.repeat(constants.PASSWORD_MAX_LENGTH + 1);
+    const base = {url: 'http://example.com/a.docx', filetype: 'docx', outputtype: 'pdf'};
+    const password = await convert({...base, password: tooLong});
+    const thumbnail = await convert({...base, outputtype: 'png', thumbnail: '{not json'});
+    const renderer = await convert({...base, documentRenderer: '{not json'});
+
+    expect(password.err).toBe(constants.CONVERT_PARAMS);
+    expect(thumbnail.err).toBe(constants.UNKNOWN);
+    expect(renderer.err).toBe(constants.UNKNOWN);
+    expect(taskResult.addRandomKeyTask).not.toHaveBeenCalled();
+    expect(rows.size).toBe(0);
+    expect(queued).toEqual([]);
   });
 
   test('requests with key keep conv_<key>_<format> and reuse the stored result', async () => {
     const params = {key: 'abc123', url: 'http://example.com/a.docx', filetype: 'docx', outputtype: 'pdf', async: true};
     await convert(params);
-    finishAll();
     const repeated = await convert(params);
 
     expect(queued).toEqual([`conv_abc123_${PDF}`]);
