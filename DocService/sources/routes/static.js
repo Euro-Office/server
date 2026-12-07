@@ -139,7 +139,10 @@ function createCacheMiddleware(prefix, cfgStorage, rout, configKey) {
             } else {
               operationContext.global.logger.error(err);
             }
-            if (!res.headersSent) {
+            if (res.headersSent) {
+              // part of the file is already sent; close the connection so the client sees a failed download instead of waiting
+              res.destroy();
+            } else {
               res.status(400).end();
             }
           }
@@ -189,3 +192,4 @@ if (storage.needServeStatic(cfgForgottenFiles) || tenantManager.isMultitenantMod
 }
 
 module.exports = router;
+module.exports.createCacheMiddleware = createCacheMiddleware;
