@@ -130,6 +130,18 @@ describe('aiProxyHandler proxyRequest (matched provider)', () => {
     expect(httpSpy).not.toHaveBeenCalled();
   });
 
+  test.each(['/v1/..%2fadmin', '/v1/..%5Cadmin', '/v1/%2e%2e%2fadmin', '/v1/chat%2Fcompletions'])(
+    'encoded separator or dot below a path-scoped base is rejected: %s',
+    async path => {
+      mockContext({aiSettings: {providers: {p1: {url: 'https://api.example.com/v1', key: 'sk-server'}}}, 'aiSettings.allowBrowserProxy': false});
+      mockAuthOk();
+      const httpSpy = jest.spyOn(utils, 'httpRequest').mockResolvedValue({response: {status: 200, headers: {}}, stream: Readable.from([])});
+      const res = await postJson('/ai-proxy', {target: 'https://api.example.com' + path, method: 'POST', headers: {}, data: '{}'});
+      expect(res.status).toBe(403);
+      expect(httpSpy).not.toHaveBeenCalled();
+    }
+  );
+
   test('sibling-prefix "/v1beta" is not matched by base "/v1"', async () => {
     mockContext({aiSettings: {providers: {p1: {url: 'https://api.example.com/v1', key: 'sk-server'}}}, 'aiSettings.allowBrowserProxy': false});
     mockAuthOk();
