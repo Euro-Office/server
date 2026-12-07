@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 // Hermetic tests for the JWT layer: marker classifier, operation claim, purpose registry, getRequestParams guard and derived keys. No server, storage or x2t.
 // Browser and Inbox share secret.inbox, so a browser token verifies as inbox; the wire-level counterpart is converterAuthConfusion.tests.js.
 
