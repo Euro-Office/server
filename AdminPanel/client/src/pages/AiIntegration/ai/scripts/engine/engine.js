@@ -30,6 +30,11 @@
  *
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 (function(window, undefined)
 {
 	window.AI = window.AI || {};
@@ -265,6 +270,23 @@ function fetchExternal(url, options, isStreaming) {
 
 (function(window, undefined)
 {
+	// The server keeps the provider keys: requests go to its /ai-proxy, which adds them.
+	// Without server settings, requests go straight to the provider.
+	function toProxyRequest(url, request) {
+		return [AI.serverSettings.proxy, {
+			"method" : request.method,
+			"headers" : {
+				"Authorization" : "Bearer " + Asc.plugin.info.jwt,
+			},
+			"body" : JSON.stringify({
+				"target" : url,
+				"method" : request.method,
+				"headers" : request.headers,
+				"data" : request.body
+			})
+		}];
+	}
+
 	async function requestWrapper(message) {
 		return new Promise(function (resolve, reject) {
 			if (AI.isLocalDesktopForNotStreamedRequests && (AI.isLocalUrl(message.url) || message.isUseProxy)) {
@@ -283,6 +305,7 @@ function fetchExternal(url, options, isStreaming) {
 					}
 				});
 			} else {
+				let requestUrl = message.url;
 				let request = {
 					method: message.method,
 					headers: message.headers
@@ -290,33 +313,16 @@ function fetchExternal(url, options, isStreaming) {
 				if (request.method != "GET") {
 					request.body = message.isBlob ? message.body : (message.body ? JSON.stringify(message.body) : "");
 
-					if (message.isUseProxy) {
-						request = {
-							"method" : request.method,
-							"body" : JSON.stringify({
-								"target" : message.url,
-								"method" : request.method,
-								"headers" : request.headers,
-								"data" : request.body
-							})
-						}
-						if (AI.serverSettings){
-							message.url = AI.serverSettings.proxy;
-							request["headers"] = {
-								"Authorization" : "Bearer " + Asc.plugin.info.jwt,
-							}
-						} else {
-							message.url = AI.PROXY_URL;
-						}
-					}
+					if (message.isUseProxy && AI.serverSettings)
+						[requestUrl, request] = toProxyRequest(message.url, request);
 				}				
 
 				try {
 					let _fetch = fetch;
-					if (message.url.startsWith("[external]"))
+					if (requestUrl.startsWith("[external]"))
 						_fetch = fetchExternal;
 
-					_fetch(message.url, request)
+					_fetch(requestUrl, request)
 						.then(function(response) {
 							return response.json()
 						})
@@ -441,6 +447,7 @@ function fetchExternal(url, options, isStreaming) {
 				});
 				resolve(reader);
 			} else {
+				let requestUrl = message.url;
 				let request = {
 					method: message.method,
 					headers: message.headers
@@ -448,33 +455,16 @@ function fetchExternal(url, options, isStreaming) {
 				if (request.method != "GET") {
 					request.body = message.isBlob ? message.body : (message.body ? JSON.stringify(message.body) : "");
 
-					if (message.isUseProxy) {
-						request = {
-							"method" : request.method,
-							"body" : JSON.stringify({
-								"target" : message.url,
-								"method" : request.method,
-								"headers" : request.headers,
-								"data" : request.body
-							})
-						}
-						if (AI.serverSettings){
-							message.url = AI.serverSettings.proxy;
-							request["headers"] = {
-								"Authorization" : "Bearer " + Asc.plugin.info.jwt,
-							}
-						} else {
-							message.url = AI.PROXY_URL;
-						}
-					}
+					if (message.isUseProxy && AI.serverSettings)
+						[requestUrl, request] = toProxyRequest(message.url, request);
 				}
 				
 				try {
 					let response = null;
-					if (!message.url.startsWith("[external]"))
-						response = await fetch(message.url, request);
+					if (!requestUrl.startsWith("[external]"))
+						response = await fetch(requestUrl, request);
 					else
-						response = await fetchExternal(message.url, request, true);
+						response = await fetchExternal(requestUrl, request, true);
 
 					resolve(response.body ? new FetchReader(response.body.getReader()) : null);
 				}
@@ -486,8 +476,6 @@ function fetchExternal(url, options, isStreaming) {
 	}
 
 	AI.TmpProviderForModels = null;
-
-	AI.PROXY_URL = "https://plugins-services.onlyoffice.com/proxy";
 
 	AI._getHeaders = function(_provider) {
 		let provider = _provider.createInstance ? _provider : AI.Storage.getProvider(_provider.name);
