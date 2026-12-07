@@ -284,6 +284,7 @@
     "exponentOld": 65537,
     "privateKeyOld": "",
     "requireIpFilterRule": true,
+    "pinFirstHost": true,
     "sendAuthorizationHeader": false,
     "refreshLockInterval": "10m",
     "dummy": {

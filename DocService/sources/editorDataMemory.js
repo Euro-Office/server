@@ -393,6 +393,7 @@ function EditorStat() {
   this.stat = {};
   this.shutdown = {};
   this.license = {};
+  this.wopiPinnedHost = {};
 }
 EditorStat.prototype = Object.create(EditorCommon.prototype);
 EditorStat.prototype.constructor = EditorStat;
@@ -610,6 +611,16 @@ EditorStat.prototype.removeLicense = async function (key) {
 EditorStat.prototype.lockNotification = async function (ctx, notificationType, ttl) {
   //true NaN !== NaN
   return this._checkAndLock(ctx, notificationType, notificationType, NaN, ttl);
+};
+EditorStat.prototype.getWopiPinnedHost = async function (ctx) {
+  return this.wopiPinnedHost[ctx.tenant] ?? null;
+};
+EditorStat.prototype.setWopiPinnedHostNX = async function (ctx, origin) {
+  const created = undefined === this.wopiPinnedHost[ctx.tenant];
+  if (created) {
+    this.wopiPinnedHost[ctx.tenant] = origin;
+  }
+  return {origin: this.wopiPinnedHost[ctx.tenant], created};
 };
 EditorStat.prototype.deleteKey = async function (_key) {
   //no need
