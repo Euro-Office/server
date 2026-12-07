@@ -2956,7 +2956,10 @@ exports.downloadFile = function (req, res) {
         const decoded = authRes.params;
         // isInJwtToken lets the download skip the private-address filter, so it must mean "this url was signed", not "some token verified"
         const signed = authRes.signedParams;
-        if (wopiClient.isWopiJwtToken(decoded)) {
+        if (wopiClient.isWopiJwtToken(decoded) && !wopiClient.isWopiJwtToken(signed)) {
+          // the WOPI editor always signs fileInfo, so an unsigned one is not taken
+          errorDescription = 'access deny';
+        } else if (wopiClient.isWopiJwtToken(decoded)) {
           if (decoded.fileInfo.Size === 0) {
             //editnew case
             requestedTemplateExt = pathModule.extname(decoded.fileInfo.BaseFileName).substring(1);
