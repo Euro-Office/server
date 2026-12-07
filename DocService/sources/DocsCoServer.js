@@ -552,7 +552,8 @@ function fillJwtByConnection(ctx, conn) {
     //edit.callbackUrl = callbackUrl;
     //edit.lang = conn.lang;
     // the mode must come back on reconnect, otherwise the client alone decides it and a viewer returns as an editor
-    edit.mode = conn.mode;
+    // a view-only connection stays view-only, whatever mode the client asked for
+    edit.mode = conn.user?.view ? 'view' : conn.mode;
     const user = edit.user;
     user.id = conn.user.idOriginal;
     user.name = conn.user.username;
@@ -2004,6 +2005,7 @@ exports.getRequestParams = getRequestParams;
 exports.checkJwt = checkJwt;
 exports.checkJwtHeader = checkJwtHeader;
 exports.canStartForceSave = canStartForceSave;
+exports.fillJwtByConnection = fillJwtByConnection;
 exports.getSessionCallback = getSessionCallback;
 exports.startRPCPromise = co.wrap(startRPC);
 exports.validateJwtPayloadForOperation = jwtService.validateJwtPayloadForOperation;

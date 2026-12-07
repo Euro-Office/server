@@ -2787,7 +2787,7 @@ exports.saveFile = function (req, res) {
       if (checkJwtRes.decoded) {
         const doc = checkJwtRes.decoded.document;
         const edit = checkJwtRes.decoded.editorConfig;
-        if (doc.ds_encrypted && !edit.ds_view && !edit.ds_isCloseCoAuthoring) {
+        if (doc.ds_encrypted && 'view' !== edit.mode && !edit.ds_view && !edit.ds_isCloseCoAuthoring) {
           isValidJwt = true;
           docId = doc.key;
           cmd.setDocId(doc.key);
