@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 const GOOD_HOST = '127.0.0.1';
 const BAD_HOST = '127.0.0.2';
 
