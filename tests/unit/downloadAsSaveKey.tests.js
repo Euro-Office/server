@@ -9,6 +9,7 @@ const path = require('path');
 const jwt = require('../../DocService/node_modules/jsonwebtoken');
 const operationContext = require('../../Common/sources/operationContext');
 const utils = require('../../Common/sources/utils');
+const constants = require('../../Common/sources/constants');
 const tenantManager = require('../../Common/sources/tenantManager');
 const taskResult = require('../../DocService/sources/taskresult');
 const docsCoServer = require('../../DocService/sources/DocsCoServer');
@@ -25,8 +26,12 @@ let docDir;
 
 function sessionToken(docId = DOC_ID, userId = 'viewer') {
   return jwt.sign(
-    {document: {key: docId, permissions: {edit: false, download: true}}, editorConfig: {user: {id: userId, index: 1}}},
-    utils.getJwtHsKey(SESSION_SECRET),
+    {
+      document: {key: docId, permissions: {edit: false, download: true}},
+      editorConfig: {user: {id: userId, index: 1}, ds_sessionTimeConnect: Date.now()}
+    },
+    //session tokens are signed with the key derived for their purpose
+    utils.getJwtHsKey(utils.deriveSecret(SESSION_SECRET, constants.JWT_PURPOSE_EDITOR_SESSION)),
     {algorithm: 'HS256', expiresIn: '1h'}
   );
 }
@@ -81,6 +86,7 @@ beforeEach(() => {
     return value;
   });
   jest.spyOn(tenantManager, 'getTenantSecret').mockResolvedValue(SESSION_SECRET);
+  jest.spyOn(tenantManager, 'getTenantDerivedSecret').mockImplementation(async (_ctx, purpose) => utils.deriveSecret(SESSION_SECRET, purpose));
   jest.spyOn(taskResult, 'select').mockResolvedValue([]);
   //same key as the real one, without the database row
   jest.spyOn(taskResult, 'addRandomKeyTask').mockImplementation(function* (_ctx, key, opt_prefix, opt_size) {
