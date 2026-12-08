@@ -499,6 +499,17 @@ function addExternalRequestOptions(ctx, uri, isInJwtToken, options, httpAgentOpt
   }
   return res;
 }
+// The caller's handler runs first, so its own error (e.g. a WOPI redirect it intercepts) wins; then the hop check
+// addExternalRequestOptions sets for a direct request. Either one stops the hop by throwing.
+function chainBeforeRedirect(callerHandler, egressHandler) {
+  if (!callerHandler || !egressHandler) {
+    return callerHandler || egressHandler;
+  }
+  return (redirectOptions, responseDetails, requestDetails) => {
+    callerHandler(redirectOptions, responseDetails, requestDetails);
+    egressHandler(redirectOptions, responseDetails, requestDetails);
+  };
+}
 // Canonicalize an external URI with the serializer the egress layer applies, so callers match on the exact bytes that will be fetched.
 function normalizeExternalUri(uri) {
   return URI.serialize(URI.parse(uri));
@@ -576,7 +587,7 @@ async function downloadUrlPromise(
     headers,
     signal: timeout?.wholeCycle && AbortSignal.timeout ? AbortSignal.timeout(ms(timeout.wholeCycle)) : undefined,
     timeout: timeout?.connectionAndInactivity ? ms(timeout.connectionAndInactivity) : undefined,
-    beforeRedirect,
+    beforeRedirect: chainBeforeRedirect(beforeRedirect, options.beforeRedirect),
     ...(maxRedirects !== undefined && {maxRedirects})
   };
   try {
@@ -668,7 +679,7 @@ async function postRequestPromise(
     headers,
     signal: timeout?.wholeCycle && AbortSignal.timeout ? AbortSignal.timeout(ms(timeout.wholeCycle)) : undefined,
     timeout: timeout?.connectionAndInactivity ? ms(timeout.connectionAndInactivity) : undefined,
-    beforeRedirect,
+    beforeRedirect: chainBeforeRedirect(beforeRedirect, options.beforeRedirect),
     ...(maxRedirects !== undefined && {maxRedirects})
   };
 
