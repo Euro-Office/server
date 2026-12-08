@@ -125,6 +125,20 @@ describe('Server-Side Request Forgery (SSRF)', () => {
       ).rejects.toThrow('Block external request');
     });
 
+    it('should not fetch: redirect outside the allowList when the caller has its own redirect handler', async () => {
+      const directCtx = createCtx({allowList: [`http://${GOOD_HOST}:${GOOD_PORT_REDIRECT}`]}, {allow: false, blockPrivateIP: false});
+      const hops = [];
+      await expect(
+        utils.downloadUrlPromise(directCtx, redirectUrl, {
+          timeout: commonTestParams.timeout,
+          limit: commonTestParams.limit,
+          beforeRedirect: redirectOptions => hops.push(redirectOptions.href)
+        })
+      ).rejects.toThrow('Block external request');
+      // the caller's handler still sees the hop before the direct-request check refuses it
+      expect(hops).toEqual([`http://${BAD_HOST}:${BAD_PORT}/`]);
+    });
+
     it('should not fetch: redirect outside the allowList when a proxy is configured', async () => {
       const directCtx = createCtx(
         {allowList: [`http://${GOOD_HOST}:${GOOD_PORT_REDIRECT}`]},
