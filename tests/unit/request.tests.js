@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 const {describe, test, expect, beforeAll, afterAll} = require('@jest/globals');
 const {Readable} = require('stream');
 const {buffer} = require('node:stream/consumers');
