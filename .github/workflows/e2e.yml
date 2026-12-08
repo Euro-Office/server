@@ -107,28 +107,13 @@ jobs:
           ( cd Metrics       && pkg . -t linux-x64 -o "$BUILD_ROOT/metrics" )
 
       - name: Build overlay image with fresh server binaries
+        # Shared with DocumentServer CI, see documentserver/e2e/overlay.sh.
         run: |
-          set -euo pipefail
-          cat > overlay.Dockerfile <<'EOF'
-          ARG NIGHTLY_IMAGE
-          FROM ${NIGHTLY_IMAGE}
-          COPY docservice fileconverter metrics default.json /tmp/srv/
-          # The install path is brand-derived (/var/www/<brand>/documentserver);
-          # locate it via the sdkjs dir, then install the binaries and defaults.
-          RUN set -eux; \
-              root="$(dirname "$(find /var/www -maxdepth 5 -type d -name sdkjs -path '*documentserver*' | head -n1)")"; \
-              test -n "$root"; \
-              install -m0755 /tmp/srv/docservice    "$root/server/DocService/docservice"; \
-              install -m0755 /tmp/srv/fileconverter "$root/server/FileConverter/converter"; \
-              install -m0755 /tmp/srv/metrics       "$root/server/Metrics/metrics"; \
-              install -m0644 /tmp/srv/default.json  "/etc/${root#/var/www/}/default.json"; \
-              rm -rf /tmp/srv
-          EOF
-          docker build \
-            --build-arg NIGHTLY_IMAGE=${{ env.NIGHTLY_IMAGE }} \
-            -t ${{ env.OVERLAY_IMAGE }} \
-            -f overlay.Dockerfile \
-            server/deploy
+          sh documentserver/e2e/overlay.sh "$NIGHTLY_IMAGE" "$OVERLAY_IMAGE" server/deploy \
+            --file docservice server/DocService/docservice \
+            --file fileconverter server/FileConverter/converter \
+            --file metrics server/Metrics/metrics \
+            --file default.json '{conf}/default.json'
 
       - name: Run packaged Redis editor data smoke test
         working-directory: server
@@ -186,4 +171,13 @@ jobs:
         with:
           name: playwright-report-${{ github.sha }}
           path: documentserver/e2e/playwright-report/
+          retention-days: 14
+
+      - name: Upload server logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: server-logs-${{ github.sha }}
+          path: documentserver/e2e/server-logs/
+          if-no-files-found: ignore
           retention-days: 14
