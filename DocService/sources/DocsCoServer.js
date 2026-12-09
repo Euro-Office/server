@@ -87,7 +87,6 @@ const crypto = require('crypto');
 const pathModule = require('path');
 const {isDeepStrictEqual} = require('util');
 const co = require('co');
-const jwt = require('jsonwebtoken');
 const ms = require('ms');
 const bytes = require('bytes');
 const storage = require('./../../Common/sources/storage/storage-base');
@@ -105,17 +104,17 @@ const gc = require('./gc');
 const shutdown = require('./shutdown');
 const pubsubService = require('./pubsubRabbitMQ');
 const wopiClient = require('./wopiClient');
+const wopiEgress = require('./wopiEgress');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
 const operationContext = require('./../../Common/sources/operationContext');
 const tenantManager = require('./../../Common/sources/tenantManager');
 const aiProxyHandler = require('./ai/aiProxyHandler');
 const {createStartupAttempt} = require('./startupRedis');
 const absentUsers = require('./absentUsers');
+const jwtService = require('./jwtService');
+const {signToken, checkJwt, checkJwtHeader} = jwtService;
 
-const cfgEditorDataStorage = config.get('services.CoAuthoring.server.editorDataStorage');
-const cfgEditorStatStorage = config.get('services.CoAuthoring.server.editorStatStorage');
-const editorDataStorage = require('./' + cfgEditorDataStorage);
-const editorStatStorage = require('./' + (cfgEditorStatStorage || cfgEditorDataStorage));
+const {editorDataStorage, editorStatStorage} = require('./editorDataStorage');
 
 const cfgEditSingleton = config.get('services.CoAuthoring.server.edit_singleton');
 const cfgEditor = config.get('services.CoAuthoring.editor');
@@ -137,7 +136,6 @@ const cfgTokenSessionAlgorithm = config.get('services.CoAuthoring.token.session.
 const cfgTokenSessionExpires = config.get('services.CoAuthoring.token.session.expires');
 const cfgTokenInboxHeader = config.get('services.CoAuthoring.token.inbox.header');
 const cfgTokenInboxPrefix = config.get('services.CoAuthoring.token.inbox.prefix');
-const cfgTokenVerifyOptions = config.util.cloneDeep(config.get('services.CoAuthoring.token.verifyOptions'));
 const cfgForceSaveEnable = config.get('services.CoAuthoring.autoAssembly.enable');
 const cfgForceSaveInterval = config.get('services.CoAuthoring.autoAssembly.interval');
 const cfgQueueRetentionPeriod = config.get('queue.retentionPeriod');
@@ -527,15 +525,16 @@ const changeConnectionInfo = co.wrap(function* (ctx, conn, cmd) {
   }
   return false;
 });
-function signToken(ctx, payload, algorithm, expiresIn, secretElem) {
-  return co(function* () {
-    const options = {algorithm, expiresIn};
-    const secret = yield tenantManager.getTenantSecret(ctx, secretElem);
-    return jwt.sign(payload, utils.getJwtHsKey(secret), options);
-  });
-}
 function needSendChanges(conn) {
   return !conn.user?.view || utils.isLiveViewer(conn);
+}
+//a forcesave assembles the full file and sends it to the callback on behalf of the user, so a viewer must not trigger it
+function canStartForceSave(conn) {
+  return !!conn.user && !conn.user.view;
+}
+//a session token does not sign the callback, so a reconnect reuses the one its user index registered at open instead of the client value
+function getSessionCallback(ctx, row, userIndex) {
+  return (row?.callback && sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, userIndex, true)) || undefined;
 }
 function fillJwtByConnection(ctx, conn) {
   return co(function* () {
@@ -553,7 +552,9 @@ function fillJwtByConnection(ctx, conn) {
     //todo
     //edit.callbackUrl = callbackUrl;
     //edit.lang = conn.lang;
-    //edit.mode = conn.mode;
+    // the mode must come back on reconnect, otherwise the client alone decides it and a viewer returns as an editor
+    // a view-only connection stays view-only, whatever mode the client asked for
+    edit.mode = conn.user?.view ? 'view' : conn.mode;
     const user = edit.user;
     user.id = conn.user.idOriginal;
     user.name = conn.user.username;
@@ -569,7 +570,8 @@ function fillJwtByConnection(ctx, conn) {
     // edit.ds_sessionId = conn.sessionId;
     edit.ds_sessionTimeConnect = conn.sessionTimeConnect;
 
-    return yield signToken(ctx, payload, tenTokenSessionAlgorithm, tenTokenSessionExpires / 1000, commonDefines.c_oAscSecretType.Session);
+    // signed with the key derived for the session family, so an inbox token cannot pass at a session sink even where both read one secret file
+    return yield signToken(ctx, constants.JWT_PURPOSE_EDITOR_SESSION, payload, tenTokenSessionAlgorithm, tenTokenSessionExpires / 1000);
   });
 }
 
@@ -730,6 +732,7 @@ async function publish(ctx, data, optDocId, optUserId, opt_pubsub) {
   return needPublish;
 }
 function* addTask(data, priority, opt_queue, opt_expiration) {
+  yield wopiEgress.attachPinnedOrigin(data.getCtx(), data.getCmd());
   const realQueue = opt_queue ? opt_queue : queue;
   yield realQueue.addTask(data, priority, opt_expiration);
 }
@@ -795,11 +798,11 @@ async function sendServerRequest(ctx, uri, dataObject, opt_checkAndFixAuthorizat
   let auth;
   if (utils.canIncludeOutboxAuthorization(ctx, uri)) {
     const secret = await tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-    const bodyToken = utils.fillJwtForRequest(ctx, dataObject, secret, true);
-    auth = utils.fillJwtForRequest(ctx, dataObject, secret, false);
+    const bodyToken = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, true);
+    auth = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, false);
     const authLen = auth.length;
     if (opt_checkAndFixAuthorizationLength && !opt_checkAndFixAuthorizationLength(auth, dataObject)) {
-      auth = utils.fillJwtForRequest(ctx, dataObject, secret, false);
+      auth = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, false);
       ctx.logger.warn('authorization too large. Use body token instead. size reduced from %d to %d', authLen, auth.length);
     }
     dataObject.setToken(bodyToken);
@@ -807,17 +810,13 @@ async function sendServerRequest(ctx, uri, dataObject, opt_checkAndFixAuthorizat
   // Status callbacks are one-shot POSTs; do not reuse stale keep-alive sockets.
   const headers = {'Content-Type': 'application/json', Connection: 'close'};
   //isInJwtToken is true because callbackUrl is required field in jwt token
-  const postRes = await utils.postRequestPromise(
-    ctx,
-    uri,
-    JSON.stringify(dataObject),
-    undefined,
-    undefined,
-    tenCallbackRequestTimeout,
-    auth,
-    tenTokenEnableRequestInbox,
+  const postRes = await utils.postRequestPromise(ctx, uri, {
+    data: JSON.stringify(dataObject),
+    timeout: tenCallbackRequestTimeout,
+    authorization: auth,
+    isInJwtToken: tenTokenEnableRequestInbox,
     headers
-  );
+  });
   ctx.logger.debug('postData response: data = %s', postRes.body);
   return postRes.body;
 }
@@ -1152,7 +1151,8 @@ async function startForceSave(
         const selectRes = await taskResult.select(ctx, docId);
         if (selectRes.length > 0) {
           res.code = commonDefines.c_oAscServerCommandErrors.NotModified;
-          if (forceSave) {
+          //the result reaches the browser, and only the relative save needs the link, so never hand out a download link for other types
+          if (forceSave && commonDefines.c_oAscForceSaveTypes.Internal === type) {
             res.url = await getForceSaveUrl(ctx, baseUrl, forceSave.convertInfo);
           }
         } else {
@@ -1248,7 +1248,7 @@ async function saveRelativeFromChanges(ctx, conn, responseKey, data) {
   let forceSaveRes;
   if (tenTokenEnableBrowser || token) {
     docId = null;
-    const checkJwtRes = await checkJwt(ctx, token, commonDefines.c_oAscSecretType.Browser);
+    const checkJwtRes = await checkJwt(ctx, token, constants.JWT_PURPOSE_BROWSER_SAVE_RELATIVE);
     if (checkJwtRes.decoded) {
       docId = checkJwtRes.decoded.key;
     } else {
@@ -1317,7 +1317,7 @@ function* startRPC(ctx, conn, responseKey, data) {
   switch (data.type) {
     case 'sendForm': {
       let forceSaveRes;
-      if (conn.user) {
+      if (canStartForceSave(conn)) {
         //isPrint - to remove forms
         const jsonParams = {documentLayout: {isPrint: true}};
         forceSaveRes = yield startForceSave(
@@ -1338,6 +1338,9 @@ function* startRPC(ctx, conn, responseKey, data) {
           undefined,
           jsonParams
         );
+      } else {
+        ctx.logger.warn('startRPC sendForm access deny: view = %s', conn.user?.view);
+        forceSaveRes = {code: commonDefines.c_oAscServerCommandErrors.UnknownError, time: null, inProgress: false};
       }
       if (!forceSaveRes || commonDefines.c_oAscServerCommandErrors.NoError !== forceSaveRes.code || forceSaveRes.inProgress) {
         sendDataRpc(ctx, conn, responseKey, forceSaveRes);
@@ -1850,53 +1853,15 @@ function createSaveTimer(ctx, docId, opt_userId, opt_userIndex, opt_userLcid, op
   });
 }
 
-function checkJwt(ctx, token, type) {
-  return co(function* () {
-    const tenTokenVerifyOptions = ctx.getCfg('services.CoAuthoring.token.verifyOptions', cfgTokenVerifyOptions);
-
-    const res = {decoded: null, description: null, code: null, token};
-    const secret = yield tenantManager.getTenantSecret(ctx, type);
-    if (undefined == secret) {
-      ctx.logger.warn('empty secret: token = %s', token);
-    }
-    try {
-      res.decoded = jwt.verify(token, utils.getJwtHsKey(secret), tenTokenVerifyOptions);
-      ctx.logger.debug('checkJwt success: decoded = %j', res.decoded);
-    } catch (err) {
-      ctx.logger.warn('checkJwt error: name = %s message = %s token = %s', err.name, err.message, token);
-      if ('TokenExpiredError' === err.name) {
-        res.code = constants.JWT_EXPIRED_CODE;
-        res.description = constants.JWT_EXPIRED_REASON + err.message;
-      } else if ('JsonWebTokenError' === err.name) {
-        res.code = constants.JWT_ERROR_CODE;
-        res.description = constants.JWT_ERROR_REASON + err.message;
-      }
-    }
-    return res;
-  });
-}
-function checkJwtHeader(ctx, req, opt_header, opt_prefix, opt_secretType) {
-  return co(function* () {
-    const tenTokenInboxHeader = ctx.getCfg('services.CoAuthoring.token.inbox.header', cfgTokenInboxHeader);
-    const tenTokenInboxPrefix = ctx.getCfg('services.CoAuthoring.token.inbox.prefix', cfgTokenInboxPrefix);
-
-    const header = opt_header || tenTokenInboxHeader;
-    const prefix = opt_prefix || tenTokenInboxPrefix;
-    const secretType = opt_secretType || commonDefines.c_oAscSecretType.Inbox;
-    const authorization = req.get(header);
-    if (authorization && authorization.startsWith(prefix)) {
-      const token = authorization.substring(prefix.length);
-      return yield checkJwt(ctx, token, secretType);
-    }
-    return null;
-  });
-}
-function getRequestParams(ctx, req, _opt_isNotInBody) {
+function getRequestParams(ctx, req, purpose) {
   return co(function* () {
     const tenTokenEnableRequestInbox = ctx.getCfg('services.CoAuthoring.token.enable.request.inbox', cfgTokenEnableRequestInbox);
     const tenTokenRequiredParams = ctx.getCfg('services.CoAuthoring.server.tokenRequiredParams', cfgTokenRequiredParams);
+    const tenTokenInboxHeader = ctx.getCfg('services.CoAuthoring.token.inbox.header', cfgTokenInboxHeader);
+    const tenTokenInboxPrefix = ctx.getCfg('services.CoAuthoring.token.inbox.prefix', cfgTokenInboxPrefix);
 
-    const res = {code: constants.NO_ERROR, description: '', isDecoded: false, params: undefined};
+    // three views of one request: wireParams is what arrived unsigned, signedParams is what the token carried, params is what the request acts on
+    const res = {code: constants.NO_ERROR, description: '', isDecoded: false, params: undefined, signedParams: {}, wireParams: {}};
     if (req.body && Buffer.isBuffer(req.body) && req.body.length > 0) {
       try {
         res.params = JSON.parse(req.body.toString('utf8'));
@@ -1905,30 +1870,37 @@ function getRequestParams(ctx, req, _opt_isNotInBody) {
       }
     }
     if (!res.params) {
-      res.params = req.query;
+      // a copy, not the live object: the merge below would otherwise rewrite req.query, and proxyCommand forwards it verbatim on the shard hop
+      res.params = utils.assignOwnSafe({}, req.query);
     }
-    if (tenTokenEnableRequestInbox) {
+    const authorization = req.get(tenTokenInboxHeader);
+    const hasBodyToken = !!res.params?.token;
+    const hasHeaderToken = authorization && authorization.startsWith(tenTokenInboxPrefix);
+    if (tenTokenEnableRequestInbox || hasBodyToken || hasHeaderToken) {
       res.code = constants.VKEY;
       let checkJwtRes;
       if (res.params.token) {
-        checkJwtRes = yield checkJwt(ctx, res.params.token, commonDefines.c_oAscSecretType.Inbox);
+        checkJwtRes = yield checkJwt(ctx, res.params.token, purpose);
       } else {
-        checkJwtRes = yield checkJwtHeader(ctx, req);
+        checkJwtRes = yield checkJwtHeader(ctx, req, purpose);
+      }
+      // a rejected or absent token must not leave attacker-controlled request params behind
+      if (!checkJwtRes || !checkJwtRes.decoded) {
+        res.params = {};
       }
       if (checkJwtRes) {
         if (checkJwtRes.decoded) {
           res.code = constants.NO_ERROR;
           res.isDecoded = true;
+          // header tokens keep their fields under payload/query, so the signed view has to be the same flattening the effective one gets
+          res.signedParams = utils.mergeJwtDecodedParams({}, checkJwtRes.decoded);
           if (tenTokenRequiredParams) {
             res.params = {};
+          } else {
+            // the wire view exists only where the wire survives; it is taken before the merge, or a field the token also names would look like one it never had
+            res.wireParams = utils.assignOwnSafe({}, res.params);
           }
-          Object.assign(res.params, checkJwtRes.decoded);
-          if (!utils.isEmptyObject(checkJwtRes.decoded.payload)) {
-            Object.assign(res.params, checkJwtRes.decoded.payload);
-          }
-          if (!utils.isEmptyObject(checkJwtRes.decoded.query)) {
-            Object.assign(res.params, checkJwtRes.decoded.query);
-          }
+          utils.mergeJwtDecodedParams(res.params, checkJwtRes.decoded);
         } else if (constants.JWT_EXPIRED_CODE == checkJwtRes.code) {
           res.code = constants.VKEY_KEY_EXPIRE;
         }
@@ -2030,9 +2002,15 @@ exports.setForceSave = setForceSave;
 exports.startForceSave = startForceSave;
 exports.resetForceSaveAfterChanges = resetForceSaveAfterChanges;
 exports.getExternalChangeInfo = getExternalChangeInfo;
-exports.checkJwt = checkJwt;
 exports.getRequestParams = getRequestParams;
+// the JWT layer lives in jwtService; re-exported so existing callers and tests keep one entry point
+exports.checkJwt = checkJwt;
 exports.checkJwtHeader = checkJwtHeader;
+exports.canStartForceSave = canStartForceSave;
+exports.fillJwtByConnection = fillJwtByConnection;
+exports.getSessionCallback = getSessionCallback;
+exports.startRPCPromise = co.wrap(startRPC);
+exports.validateJwtPayloadForOperation = jwtService.validateJwtPayloadForOperation;
 
 async function encryptPasswordParams(ctx, data) {
   let dataWithPassword;
@@ -2090,8 +2068,8 @@ exports.install = function (server, app, callbackFunction) {
         const handshake = socket.handshake;
         const token = handshake?.auth?.session || handshake?.auth?.token;
         if (tenTokenEnableBrowser || token) {
-          const secretType = handshake?.auth?.session ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
-          checkJwtRes = yield checkJwt(ctx, token, secretType);
+          const purpose = handshake?.auth?.session ? constants.JWT_PURPOSE_EDITOR_SESSION : constants.JWT_PURPOSE_BROWSER_OPEN;
+          checkJwtRes = yield checkJwt(ctx, token, purpose);
           if (!checkJwtRes.decoded) {
             res = new Error('not authorized');
             res.data = {code: checkJwtRes.code, description: checkJwtRes.description};
@@ -2154,7 +2132,13 @@ exports.install = function (server, app, callbackFunction) {
               (conn.isCloseCoAuthoring || (conn.user && conn.user.view)) &&
               ('getLock' == data.type || 'saveChanges' == data.type || 'isSaveLock' == data.type)
             ) {
-              ctx.logger.warn('conn.user.view||isCloseCoAuthoring access deny: type = %s', data.type);
+              ctx.logger.warn(
+                'conn.user.view||isCloseCoAuthoring access deny: type = %s; view = %s; isCloseCoAuthoring = %s; editorType = %s',
+                data.type,
+                conn.user?.view,
+                conn.isCloseCoAuthoring,
+                conn.editorType
+              );
               sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
               conn.disconnect(true);
               return;
@@ -2214,7 +2198,7 @@ exports.install = function (server, app, callbackFunction) {
                 break;
               case 'forceSaveStart': {
                 let forceSaveRes;
-                if (conn.user) {
+                if (canStartForceSave(conn)) {
                   forceSaveRes = yield startForceSave(
                     ctx,
                     docId,
@@ -2232,6 +2216,7 @@ exports.install = function (server, app, callbackFunction) {
                     conn
                   );
                 } else {
+                  ctx.logger.warn('forceSaveStart access deny: view = %s', conn.user?.view);
                   forceSaveRes = {code: commonDefines.c_oAscServerCommandErrors.UnknownError, time: null};
                 }
                 sendData(ctx, conn, {type: 'forceSaveStart', messages: forceSaveRes});
@@ -2833,10 +2818,10 @@ exports.install = function (server, app, callbackFunction) {
     return name;
   }
   function isEditMode(permissions, mode) {
-    //like this.api.asc_setViewMode(!this.appOptions.isEdit && !this.appOptions.isRestrictedEdit);
-    //https://github.com/ONLYOFFICE/web-apps/blob/4a7879b4f88f315fe94d9f7d97c0ed8aa9f82221/apps/documenteditor/main/app/controller/Main.js#L1743
-    //todo permissions in embed editor
-    //https://github.com/ONLYOFFICE/web-apps/blob/72b8350c71e7b314b63b8eec675e76156bb4a2e4/apps/documenteditor/forms/app/controller/ApplicationController.js#L627
+    // this is the ceiling of rights taken from the token, not a copy of any client formula
+    // the client may only lower it, by sending mode 'view' or by calling asc_setCanSendChanges, and the server sees only the first
+    // every client condition that allows writing to the server must stay a subset of this
+    //todo the ceiling ignores editorType and fileType, so fillForms and review count even for editors that do not support them
     return (
       (!mode || mode !== 'view') &&
       (!permissions || permissions.edit !== false || permissions.review === true || permissions.comment === true || permissions.fillForms === true)
@@ -3071,7 +3056,7 @@ exports.install = function (server, app, callbackFunction) {
     const tenTokenRequiredParams = ctx.getCfg('services.CoAuthoring.server.tokenRequiredParams', cfgTokenRequiredParams);
 
     //TODO: Do authorization etc. check md5 or query db
-    ctx.logger.debug('auth time: %d', data.time);
+    ctx.logger.debug('auth time: %d; requestedMode = %s; format = %s', data.time, data.mode, data.openCmd?.format);
     if (data.token && data.user) {
       // only taken from a validated token, never from the client message
       delete data.referenceData;
@@ -3079,11 +3064,12 @@ exports.install = function (server, app, callbackFunction) {
       ctx.setUserId(data.user.id);
       const [licenseInfo] = yield tenantManager.getTenantLicense(ctx);
       let isDecoded = false;
+      let isSessionAuth = false;
       //check jwt
       const token = data.jwtSession || data.jwtOpen;
       if (tenTokenEnableBrowser || token) {
-        const secretType = data.jwtSession ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
-        const checkJwtRes = yield checkJwt(ctx, token, secretType);
+        const purpose = data.jwtSession ? constants.JWT_PURPOSE_EDITOR_SESSION : constants.JWT_PURPOSE_BROWSER_OPEN;
+        const checkJwtRes = yield checkJwt(ctx, token, purpose);
         if (checkJwtRes.decoded) {
           isDecoded = true;
           const decoded = checkJwtRes.decoded;
@@ -3094,6 +3080,7 @@ exports.install = function (server, app, callbackFunction) {
           } else if (decoded.editorConfig && undefined !== decoded.editorConfig.ds_sessionTimeConnect) {
             //reconnection
             fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
+            isSessionAuth = true;
           } else if (decoded.version) {
             //version required, but maybe add new type like jwtSession?
             //version history
@@ -3133,6 +3120,12 @@ exports.install = function (server, app, callbackFunction) {
       const docId = data.docid;
       const user = data.user;
 
+      //todo minimize select calls on opening
+      const result = yield taskResult.select(ctx, docId);
+      const resultRow = result.length > 0 ? result[0] : null;
+      if (isSessionAuth) {
+        data.documentCallbackUrl = getSessionCallback(ctx, resultRow, user.indexUser);
+      }
       let wopiParams = null,
         wopiParamsFull = null,
         openedAtStr;
@@ -3150,9 +3143,6 @@ exports.install = function (server, app, callbackFunction) {
           cmd.setWithAuthorization(true);
         }
       }
-      //todo minimize select calls on opening
-      const result = yield taskResult.select(ctx, docId);
-      const resultRow = result.length > 0 ? result[0] : null;
       if (wopiParams) {
         if (resultRow && resultRow.callback) {
           wopiParamsFull = wopiClient.parseWopiCallback(ctx, data.documentCallbackUrl, resultRow.callback);
@@ -3235,6 +3225,7 @@ exports.install = function (server, app, callbackFunction) {
       conn.referenceData = data.referenceData;
       conn.fileName = data.fileName;
       conn.permissions = data.permissions;
+      conn.mode = data.mode;
       conn.user = {
         id: curUserId,
         idOriginal: curUserIdOriginal,
@@ -4677,6 +4668,24 @@ exports.healthCheck = function (req, res) {
     }
   });
 };
+// the carrier and the two routing keys are transport, not command input: proxyCommand adds the shard key on the internal hop, so it can never be signed
+const COMMAND_TRANSPORT_FIELDS = new Set(['token', constants.SHARD_KEY_API_NAME, constants.SHARD_KEY_WOPI_NAME]);
+// A verified command must be exactly the token: every field here selects the action, so one that arrived on the wire without the token
+// naming the same value is refused by name rather than dropped, which would silently turn a valid-looking request into a different command.
+// The comparison is against the wire view, taken before the merge, because the merge has already let the signed value win by then.
+function unsignedCommandFields(authRes) {
+  const signed = authRes.signedParams || {};
+  const names = [];
+  for (const name of Object.keys(authRes.wireParams || {})) {
+    if (COMMAND_TRANSPORT_FIELDS.has(name)) {
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(signed, name) || !isDeepStrictEqual(authRes.wireParams[name], signed[name])) {
+      names.push(name);
+    }
+  }
+  return names;
+}
 function validateInputParams(ctx, authRes, command) {
   const commandsWithoutKey = ['version', 'license', 'getForgottenList'];
   const isValidWithoutKey = commandsWithoutKey.includes(command.c);
@@ -4747,17 +4756,13 @@ async function proxyCommand(ctx, req, params) {
   }
   ctx.logger.info('commandFromServer proxy request with "key" to correctly process commands in sharded cluster to url:%s', url);
   //isInJwtToken is true because 'command' is always internal
-  return await utils.postRequestPromise(
-    ctx,
-    url,
-    req.body,
-    null,
-    req.body.length,
-    tenCallbackRequestTimeout,
-    undefined,
-    tenTokenEnableRequestInbox,
-    req.headers
-  );
+  return await utils.postRequestPromise(ctx, url, {
+    data: req.body,
+    dataSize: req.body.length,
+    timeout: tenCallbackRequestTimeout,
+    isInJwtToken: tenTokenEnableRequestInbox,
+    headers: req.headers
+  });
 }
 /**
  * Server commands handler.
@@ -4899,11 +4904,18 @@ exports.commandFromServer = function (req, res) {
       ctx.initFromRequest(req);
       yield ctx.initTenantCache();
       ctx.logger.info('commandFromServer start');
-      const authRes = yield getRequestParams(ctx, req);
+      const authRes = yield getRequestParams(ctx, req, constants.JWT_PURPOSE_COMMAND);
       const params = authRes.params;
+      const unsigned = authRes.isDecoded ? unsignedCommandFields(authRes) : [];
       // Key is document id
       output.key = params.key;
-      output.error = validateInputParams(ctx, authRes, params);
+      if (unsigned.length > 0) {
+        // only the names, never the values, and only the first few: the list is attacker-sized
+        ctx.logger.warn('commandFromServer refused: %d field(s) did not come from the token: %j', unsigned.length, unsigned.slice(0, 10));
+        output.error = commonDefines.c_oAscServerCommandErrors.Token;
+      } else {
+        output.error = validateInputParams(ctx, authRes, params);
+      }
       if (output.error === commonDefines.c_oAscServerCommandErrors.NoError) {
         if (params.key && !req.query[constants.SHARD_KEY_API_NAME] && !req.query[constants.SHARD_KEY_WOPI_NAME] && process.env.DEFAULT_SHARD_KEY) {
           postRes = yield proxyCommand(ctx, req, params);

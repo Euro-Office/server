@@ -170,6 +170,12 @@ async function replaceTenantConfig(ctx, config) {
   return config;
 }
 
+// per-purpose key for the tokens Document Server both issues and verifies; it has no config element, it is computed from the session secret
+async function getTenantDerivedSecret(ctx, purpose) {
+  const base = await getTenantSecret(ctx, commonDefines.c_oAscSecretType.Session);
+  return utils.deriveSecret(base, purpose);
+}
+
 function getTenantSecret(ctx, type) {
   return co(function* () {
     let cfgTenant;
@@ -438,6 +444,7 @@ exports.getTenantByRequest = getTenantByRequest;
 exports.getTenantPathPrefix = getTenantPathPrefix;
 exports.getTenantConfig = getTenantConfig;
 exports.getTenantSecret = getTenantSecret;
+exports.getTenantDerivedSecret = getTenantDerivedSecret;
 exports.getTenantLicense = getTenantLicense;
 exports.getServerLicense = getServerLicense;
 exports.setDefLicense = setDefLicense;

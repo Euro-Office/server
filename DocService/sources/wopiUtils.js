@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 'use strict';
 
 const crypto = require('crypto');
@@ -129,21 +134,62 @@ async function fillStandardHeaders(ctx, headers, url, access_token) {
 async function getWopiFileUrl(ctx, fileInfo, userAuth) {
   const tenMaxDownloadBytes = ctx.getCfg('FileConverter.converter.maxDownloadBytes', cfgMaxDownloadBytes);
   let url;
+  // the three sources carry credentials differently across a redirect, so the caller is told which one this is
+  let kind;
+  let access_token;
   const headers = {'X-WOPI-MaxExpectedSize': tenMaxDownloadBytes};
   if (fileInfo?.FileUrl) {
     //Requests to the FileUrl can not be signed using proof keys. The FileUrl is used exactly as provided by the host, so it does not necessarily include the access token, which is required to construct the expected proof.
     url = fileInfo.FileUrl;
+    kind = 'fileUrl';
   } else if (fileInfo?.TemplateSource) {
     url = fileInfo.TemplateSource;
+    kind = 'templateSource';
   } else if (userAuth) {
     url = `${userAuth.wopiSrc}/contents?access_token=${encodeURIComponent(userAuth.access_token)}`;
     await fillStandardHeaders(ctx, headers, url, userAuth.access_token);
+    kind = 'contents';
+    access_token = userAuth.access_token;
   }
   ctx.logger.debug('getWopiFileUrl url=%s; headers=%j', url, headers);
-  return {url, headers};
+  return {url, headers, kind, access_token};
+}
+
+// the headers a signed request carries are bound to its url, so a hop has to drop them before it can re-sign
+const URL_BOUND_HEADERS = ['Authorization', 'X-WOPI-Proof', 'X-WOPI-ProofOld', 'X-WOPI-TimeStamp'];
+function withoutUrlBoundHeaders(headers) {
+  const res = {};
+  const dropped = new Set(URL_BOUND_HEADERS.map(name => name.toLowerCase()));
+  for (const name of Object.keys(headers ?? {})) {
+    if (!dropped.has(name.toLowerCase())) {
+      res[name] = headers[name];
+    }
+  }
+  return res;
+}
+// a WOPI destination is only ever an http(s) URL, so reject every other scheme before egress
+function isHttpScheme(url) {
+  try {
+    const protocol = new URL(url).protocol;
+    return 'http:' === protocol || 'https:' === protocol;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Standard beforeRedirect handler that blocks all redirects for WOPI requests
+ */
+function blockWopiRedirect(_options, responseDetails) {
+  const err = new Error(`WOPI redirect ${responseDetails.statusCode} blocked`);
+  err.statusCode = responseDetails.statusCode;
+  throw err;
 }
 
 module.exports = {
   getWopiFileUrl,
-  fillStandardHeaders
+  withoutUrlBoundHeaders,
+  fillStandardHeaders,
+  blockWopiRedirect,
+  isHttpScheme
 };

@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 'use strict';
 
 const {pipeline} = require('stream/promises');
@@ -42,6 +47,7 @@ const utils = require('./../../../Common/sources/utils');
 const operationContext = require('./../../../Common/sources/operationContext');
 const commonDefines = require('./../../../Common/sources/commondefines');
 const tenantManager = require('./../../../Common/sources/tenantManager');
+const constants = require('./../../../Common/sources/constants');
 const docsCoServer = require('./../DocsCoServer');
 const statsDClient = require('./../../../Common/sources/statsdclient');
 
@@ -102,6 +108,53 @@ function handleCorsHeaders(req, res, ctx, handleOptions = true) {
   }
 
   return false; // Not an OPTIONS request or origin not allowed
+}
+
+// True when the normalized target is the configured base origin+path or strictly under it; component check blocks '..' escape, sibling-prefix borrow (/v1 vs /v1beta) and userinfo/host tricks.
+function isUnderProviderBase(baseUrl, normalizedTarget) {
+  let base;
+  let target;
+  try {
+    base = new URL(baseUrl);
+    target = new URL(normalizedTarget);
+  } catch (_) {
+    return false;
+  }
+  if (base.origin !== target.origin) {
+    return false;
+  }
+  const basePath = base.pathname;
+  // Root base path means the admin trusts the whole origin.
+  if (basePath === '/') {
+    return true;
+  }
+  // an encoded slash, backslash or dot survives normalization, and a provider or gateway that decodes it may route outside the base path
+  if (/%2f|%5c|%2e/i.test(target.pathname)) {
+    return false;
+  }
+  if (target.pathname === basePath) {
+    return true;
+  }
+  const boundary = basePath.endsWith('/') ? basePath : basePath + '/';
+  return target.pathname.startsWith(boundary);
+}
+
+// Methods refused on the matched-provider path; a narrow denylist keeps AI/MCP verbs (GET/POST/PUT/PATCH/DELETE) working.
+const MATCHED_FORBIDDEN_METHODS = ['CONNECT', 'TRACE'];
+
+// Merge server-injected provider headers over client headers, dropping any client case-variant so it cannot shadow the injected value on the wire.
+function mergeProviderHeaders(clientHeaders, providerHeaders) {
+  const res = {...clientHeaders};
+  for (const injected of Object.keys(providerHeaders)) {
+    const lower = injected.toLowerCase();
+    for (const existing of Object.keys(res)) {
+      if (existing.toLowerCase() === lower) {
+        delete res[existing];
+      }
+    }
+    res[injected] = providerHeaders[injected];
+  }
+  return res;
 }
 
 /**
@@ -165,9 +218,12 @@ async function proxyRequest(req, res) {
     let userId = '';
     let userName = '';
     let userCustomerId = '';
-    const checkJwtRes = await docsCoServer.checkJwtHeader(ctx, req, 'Authorization', 'Bearer ', commonDefines.c_oAscSecretType.Session);
-    if (!checkJwtRes || checkJwtRes.err) {
-      ctx.logger.error('proxyRequest: checkJwtHeader error: %s', checkJwtRes?.err);
+    const checkJwtRes = await docsCoServer.checkJwtHeader(ctx, req, constants.JWT_PURPOSE_EDITOR_SESSION, {
+      header: 'Authorization',
+      prefix: 'Bearer '
+    });
+    if (!checkJwtRes || !checkJwtRes.decoded) {
+      ctx.logger.error('proxyRequest: checkJwtHeader error: %s', checkJwtRes?.description);
       res.status(403).json({
         error: {
           message: 'proxyRequest: checkJwtHeader error',
@@ -199,16 +255,29 @@ async function proxyRequest(req, res) {
     const body = JSON.parse(req.body);
     let uri = body.target;
 
+    // Match and fetch on the same canonical bytes; a raw match lets '..' or '%2e%2e' escape the configured base path (egress re-normalizes before fetch).
+    let normalizedTarget = null;
+    if (typeof uri === 'string') {
+      try {
+        const canon = utils.normalizeExternalUri(uri);
+        const parsed = new URL(canon);
+        // Only http(s) targets are eligible for the trusted matched path.
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          normalizedTarget = canon;
+        }
+      } catch (_) {
+        normalizedTarget = null;
+      }
+    }
+
     const providerHeaders = {};
     let providerMatched = false;
-    // Determine which API key to use based on the target URL
-    if (uri) {
-      for (const providerName in tenAiApi.providers) {
-        const tenProvider = tenAiApi.providers[providerName];
-        if (uri.startsWith(tenProvider.url)) {
+    // Determine which API key to use; match on normalized origin + path containment so the key is bound to the configured base.
+    if (normalizedTarget) {
+      for (const tenProvider of Object.values(tenAiApi.providers)) {
+        if (tenProvider?.url && isUnderProviderBase(tenProvider.url, normalizedTarget)) {
           providerMatched = true;
-
-          // Generate appropriate headers based on provider type
+          uri = normalizedTarget;
           uri = insertKeyToProvider(ctx, tenProvider.url, tenProvider.key, uri, providerHeaders);
           break;
         }
@@ -227,8 +296,20 @@ async function proxyRequest(req, res) {
       return;
     }
 
-    // Merge key in headers
-    const headers = {...body.headers, ...providerHeaders};
+    // Matched path attaches the org credential; validate the client-shaped request before egress.
+    if (body.headers != null && (typeof body.headers !== 'object' || Array.isArray(body.headers))) {
+      ctx.logger.warn('proxyRequest: invalid headers');
+      res.status(400).json({error: {message: 'proxyRequest: invalid headers', code: '400'}});
+      return;
+    }
+    if (typeof body.method !== 'string' || MATCHED_FORBIDDEN_METHODS.includes(body.method.toUpperCase())) {
+      ctx.logger.warn('proxyRequest: method not allowed');
+      res.status(400).json({error: {message: 'proxyRequest: method not allowed', code: '400'}});
+      return;
+    }
+
+    // Server-injected provider headers are authoritative; drop any client case-variant so it cannot shadow them (axios does NOT dedupe header names case-insensitively).
+    const headers = mergeProviderHeaders(body.headers || {}, providerHeaders);
 
     // Preserve Accept-Encoding from original request if not explicitly provided
     if (!headers['accept-encoding'] && req.headers['accept-encoding']) {
@@ -256,12 +337,12 @@ async function proxyRequest(req, res) {
         const auth = utils.fillJwtForRequest(ctx, dataObject, secret, false);
         headers[tenTokenOutboxHeader] = tenTokenOutboxPrefix + auth;
       }
-      // Replace protocol, host and port in URI with proxy URL
+      // Route through the proxy: protocol, hostname and port come from the proxy; set port explicitly so a default-port proxy does not inherit the provider port.
       const proxyUrl = new URL(tenAiApiProxy);
       const targetUrl = new URL(uri);
       targetUrl.protocol = proxyUrl.protocol;
-      targetUrl.host = proxyUrl.host;
-      targetUrl.port = proxyUrl.port || targetUrl.port;
+      targetUrl.hostname = proxyUrl.hostname;
+      targetUrl.port = proxyUrl.port;
       uri = targetUrl.toString();
       ctx.logger.debug(`proxyRequest: Updated URI to use proxy host: ${tenAiApiProxy}`);
     }
@@ -296,7 +377,9 @@ async function proxyRequest(req, res) {
       requestParams.limit, // Size limit
       requestParams.isInJwtToken, // Filter private requests
       {
-        decompress: false
+        decompress: false,
+        // Matched path runs with the private-IP filter off (isInJwtToken=true), so never follow a redirect to a different private/metadata host.
+        maxRedirects: 0
       }
     );
 
@@ -307,20 +390,27 @@ async function proxyRequest(req, res) {
     await pipeline(result.stream, res);
     success = true;
   } catch (error) {
-    ctx.logger.error(`proxyRequest: AI API request error: %s`, error);
-    if (error.response) {
-      // Set the response headers to match the target response
-      res.set(error.response.headers);
-
-      // Use pipeline to pipe the response data to the client
-      await pipeline(error.response.data, res);
+    if (error.code === 'ERR_STREAM_PREMATURE_CLOSE') {
+      ctx.logger.debug('proxyRequest: client disconnected: %s', error.stack);
     } else {
-      res.status(500).json({
-        error: {
-          message: 'proxyRequest: AI API request error',
-          code: '500'
+      ctx.logger.error(`proxyRequest: AI API request error: %s`, error);
+    }
+    if (!res.headersSent) {
+      try {
+        if (error.response) {
+          res.set(error.response.headers);
+          await pipeline(error.response.data, res);
+        } else {
+          res.status(500).json({
+            error: {
+              message: 'proxyRequest: AI API request error',
+              code: '500'
+            }
+          });
         }
-      });
+      } catch (responseError) {
+        ctx.logger.debug('proxyRequest: error sending error response: %s', responseError.stack);
+      }
     }
   } finally {
     // Record the time taken for the proxyRequest in StatsD (skip cors requests and errors)
@@ -382,5 +472,6 @@ async function getPluginSettingsForInterface(ctx) {
 module.exports = {
   proxyRequest,
   getPluginSettings,
-  getPluginSettingsForInterface
+  getPluginSettingsForInterface,
+  mergeProviderHeaders
 };

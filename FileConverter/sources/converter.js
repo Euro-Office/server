@@ -57,6 +57,7 @@ const utils = require('./../../Common/sources/utils');
 const constants = require('./../../Common/sources/constants');
 const baseConnector = require('../../DocService/sources/databaseConnectors/baseConnector');
 const wopiUtils = require('./../../DocService/sources/wopiUtils');
+const wopiEgress = require('./../../DocService/sources/wopiEgress');
 const taskResult = require('./../../DocService/sources/taskresult');
 const statsDClient = require('./../../Common/sources/statsdclient');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
@@ -66,6 +67,7 @@ const tenantManager = require('./../../Common/sources/tenantManager');
 const {detectCertType} = require('./signing/pdfSigningCore');
 const {signPdfFile: signPdfFileKms} = require('./signing/pdfAwsKmsSigner');
 const {signPdfFile: signPdfFileCsc} = require('./signing/pdfCscSigner');
+const {getChildEnv} = require('./childEnv');
 
 const cfgMaxDownloadBytes = config.get('FileConverter.converter.maxDownloadBytes');
 const cfgDownloadTimeout = config.get('FileConverter.converter.downloadTimeout');
@@ -515,7 +517,7 @@ function replaceEmptyFile(ctx, fileFrom, ext, _lcid) {
     }
   }
 }
-function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_headers) {
+function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_headers, opt_wopi) {
   const tenMaxDownloadBytes = ctx.getCfg('FileConverter.converter.maxDownloadBytes', cfgMaxDownloadBytes);
   const tenDownloadTimeout = ctx.getCfg('FileConverter.converter.downloadTimeout', cfgDownloadTimeout);
   const tenDownloadAttemptMaxCount = ctx.getCfg('FileConverter.converter.downloadAttemptMaxCount', cfgDownloadAttemptMaxCount);
@@ -525,16 +527,26 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
   let sha256 = null;
   let downloadAttemptCount = 0;
   const urlParsed = url.parse(uri);
-  const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
+  // a wopi destination is judged by the wopi egress boundary, everything else keeps the plain host filter
+  const filterStatus = opt_wopi ? 0 : yield* utils.checkHostFilter(ctx, urlParsed.hostname);
   if (0 == filterStatus) {
     while (constants.NO_ERROR !== res && downloadAttemptCount++ < tenDownloadAttemptMaxCount) {
       try {
         let authorization;
         if (utils.canIncludeOutboxAuthorization(ctx, uri) && withAuthorization) {
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-          authorization = utils.fillJwtForRequest(ctx, {url: uri}, secret, false);
+          authorization = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_DOWNLOAD, {url: uri}, secret, false);
         }
-        const getRes = yield utils.downloadUrlPromise(ctx, uri, tenDownloadTimeout, tenMaxDownloadBytes, authorization, isInJwtToken, opt_headers);
+        const downloadOptions = {
+          timeout: tenDownloadTimeout,
+          limit: tenMaxDownloadBytes,
+          authorization,
+          isInJwtToken,
+          headers: opt_headers
+        };
+        const getRes = yield opt_wopi
+          ? wopiEgress.download(ctx, uri, {...downloadOptions, ...opt_wopi})
+          : utils.downloadUrlPromise(ctx, uri, downloadOptions);
         data = getRes.body;
         sha256 = getRes.sha256;
         res = constants.NO_ERROR;
@@ -1196,7 +1208,7 @@ function* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, g
     const tenSpawnOptions = ctx.getCfg('FileConverter.converter.spawnOptions', cfgSpawnOptions);
     //copy to avoid modification of global cfgSpawnOptions
     const spawnOptions = Object.assign({}, tenSpawnOptions);
-    spawnOptions.env = Object.assign({}, process.env, spawnOptions.env);
+    spawnOptions.env = getChildEnv(process.env, spawnOptions.env);
     if (authorProps.lastModifiedBy && authorProps.modified) {
       spawnOptions.env['LAST_MODIFIED_BY'] = authorProps.lastModifiedBy;
       spawnOptions.env['MODIFIED'] = authorProps.modified;
@@ -1258,16 +1270,26 @@ function* ExecuteTask(ctx, task) {
       let withAuthorization = cmd.getWithAuthorization();
       let headers;
       let fileSize;
+      let wopiResource;
       const wopiParams = cmd.getWopiParams();
       if (wopiParams) {
         withAuthorization = false;
-        isInJwtToken = true;
+        // WOPI src is untrusted, keep the private-IP filter for the download and x2t
+        isInJwtToken = false;
         const fileInfo = wopiParams.commonInfo?.fileInfo;
         fileSize = fileInfo?.Size;
-        ({url, headers} = yield wopiUtils.getWopiFileUrl(ctx, fileInfo, wopiParams.userAuth));
+        let kind;
+        let access_token;
+        ({url, headers, kind, access_token} = yield wopiUtils.getWopiFileUrl(ctx, fileInfo, wopiParams.userAuth));
+        // the converter never reads the pin store, it judges against the pin DocService put in the task
+        wopiResource = {kind, access_token, pinnedOrigin: wopiParams.pinnedOrigin ?? null};
       }
-      if (undefined === fileSize || fileSize > 0) {
-        error = yield* downloadFile(ctx, url, dataConvert.fileFrom, withAuthorization, isInJwtToken, headers);
+      if (wopiParams && !wopiUtils.isHttpScheme(url)) {
+        // reject non-http(s) WOPI destinations before any egress
+        ctx.logger.warn('wopi download blocked, unsupported scheme url=%s', url);
+        error = constants.CONVERT_PARAMS;
+      } else if (undefined === fileSize || fileSize > 0) {
+        error = yield* downloadFile(ctx, url, dataConvert.fileFrom, withAuthorization, isInJwtToken, headers, wopiResource);
       }
       if (constants.NO_ERROR === error) {
         replaceEmptyFile(ctx, dataConvert.fileFrom, format, cmd.getLCID());
@@ -1449,3 +1471,5 @@ function run() {
 }
 exports.run = run;
 exports.ExecuteTask = ExecuteTask;
+//for tests
+exports.spawnProcess = spawnProcess;

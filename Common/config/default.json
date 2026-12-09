@@ -14,7 +14,7 @@
     "providers": {},
     "version": 3,
     "timeout": "5m",
-    "allowedCorsOrigins": ["https://onlyoffice.github.io", "https://onlyoffice-plugins.github.io"],
+    "allowedCorsOrigins": [],
     "proxy": ""
   },
   "security": {
@@ -283,6 +283,8 @@
     "modulusOld": "",
     "exponentOld": 65537,
     "privateKeyOld": "",
+    "requireIpFilterRule": true,
+    "pinFirstHost": true,
     "sendAuthorizationHeader": false,
     "refreshLockInterval": "10m",
     "dummy": {
@@ -350,7 +352,9 @@
         "documentFormatsFile": "../../document-formats/onlyoffice-docs-formats.json",
         "downloadFileAllowExt": ["pdf", "xlsx"],
         "tokenRequiredParams": true,
-        "forceSaveUsingButtonWithoutChanges": false
+        "forceSaveUsingButtonWithoutChanges": false,
+        "docbuilderEnable": true,
+        "convertServiceEnable": true
       },
       "requestDefaults": {
         "headers": {
@@ -454,19 +458,21 @@
         "allowMetaIPAddress": false
       },
       "secret": {
-        "browser": {"string": "secret", "file": ""},
-        "inbox": {"string": "secret", "file": ""},
-        "outbox": {"string": "secret", "file": ""},
-        "session": {"string": "secret", "file": ""}
+        "browser": {"string": "developer-only-not-a-real-secret", "file": ""},
+        "inbox": {"string": "developer-only-not-a-real-secret", "file": ""},
+        "outbox": {"string": "developer-only-not-a-real-secret", "file": ""},
+        "session": {"string": "developer-only-not-a-real-secret", "file": ""}
       },
       "token": {
         "enable": {
-          "browser": false,
+          "browser": true,
           "request": {
-            "inbox": false,
-            "outbox": false
+            "inbox": true,
+            "outbox": true
           }
         },
+        "purposeCheck": "validate",
+        "requireOperationForUnsignedSource": true,
         "browser": {
           "secretFromInbox": true
         },

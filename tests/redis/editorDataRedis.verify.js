@@ -94,6 +94,7 @@ async function verify() {
       'getPresenceUniqueViewUsersOfMonth',
       'getShutdownCount',
       'getViewerConnectionsCount',
+      'getWopiPinnedHost',
       'healthCheck',
       'incrEditorConnectionsCountByShard',
       'incrLiveViewerConnectionsCountByShard',
@@ -107,7 +108,8 @@ async function verify() {
       'setEditorConnectionsCountByShard',
       'setLicense',
       'setLiveViewerConnectionsCountByShard',
-      'setViewerConnectionsCountByShard'
+      'setViewerConnectionsCountByShard',
+      'setWopiPinnedHostNX'
     ].sort();
     assert.deepEqual(publicMethods(data), expectedDataMethods);
     assert.deepEqual(publicMethods(stat), expectedStatMethods);
@@ -120,6 +122,15 @@ async function verify() {
     const coldStat = new EditorStat();
     resources.push(coldStat);
     assert.equal(await coldStat.lockNotification(ctx, 'cold-start', 5), true);
+
+    // the WOPI host pin is written once and read back by every node
+    const pinCtx = context(`${ctx.tenant}-pin`);
+    assert.equal(await coldStat.getWopiPinnedHost(pinCtx), null);
+    assert.deepEqual(await coldStat.setWopiPinnedHostNX(pinCtx, 'https://a.example'), {origin: 'https://a.example', created: true});
+    assert.deepEqual(await coldStat.setWopiPinnedHostNX(pinCtx, 'https://b.example'), {origin: 'https://a.example', created: false});
+    assert.equal(await stat.getWopiPinnedHost(pinCtx), 'https://a.example');
+    await coldStat.deleteKey(`${coldStat._statBase(pinCtx)}wopiPinnedHost`);
+    assert.equal(await coldStat.getWopiPinnedHost(pinCtx), null);
 
     const presenceCtx = context(ctx.tenant, {'services.CoAuthoring.expire.presence': 1});
     const presenceDoc = 'presence:{}:/文';

@@ -24,6 +24,7 @@ const storage = require('../../Common/sources/storage/storage-base');
 const taskResult = require('../../DocService/sources/taskresult');
 const wopiClient = require('../../DocService/sources/wopiClient');
 const wopiUtils = require('../../DocService/sources/wopiUtils');
+const wopiEgress = require('../../DocService/sources/wopiEgress');
 const utils = require('../../Common/sources/utils');
 const config = require('../../Common/node_modules/config');
 const log4js = require('../../Common/node_modules/log4js');
@@ -177,16 +178,13 @@ function fakeWopiHost({tokenValid = true} = {}) {
     userAuth: {wopiSrc: 'https://wopi.example.test/wopi/files/1', access_token: 'token', mode: 'edit'},
     commonInfo: {lockId: 'lock', fileInfo: {SupportsLocks: true, SupportsUpdate: true, BaseFileName: 'document.docx'}}
   });
-  jest.spyOn(utils, 'checkHostFilter').mockImplementation(function* () {
-    yield Promise.resolve();
-    return 0;
-  });
+  jest.spyOn(wopiEgress, 'post').mockImplementation((ctx, uri, opts) => utils.postRequestPromise(ctx, uri, opts));
   jest.spyOn(wopiUtils, 'fillStandardHeaders').mockResolvedValue(undefined);
   jest.spyOn(canvasservice, 'commandOpenStartPromise').mockResolvedValue(undefined);
   jest.spyOn(storage, 'headObject').mockResolvedValue({ContentLength: 1});
   jest.spyOn(storage, 'createReadStream').mockResolvedValue({readStream: {}});
   jest.spyOn(utils, 'postRequestPromise').mockImplementation(async (...args) => {
-    const override = args[8]['X-WOPI-Override'];
+    const override = args[2].headers['X-WOPI-Override'];
     const reject = statusCode => {
       throw Object.assign(new Error(`WOPI ${override} ${statusCode}`), {statusCode});
     };

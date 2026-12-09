@@ -54,6 +54,7 @@ const taskResult = require('./taskresult');
 const newFileTemplateUtils = require('./newFileTemplateUtils');
 const wopiUtils = require('./wopiUtils');
 const wopiClient = require('./wopiClient');
+const wopiEgress = require('./wopiEgress');
 const utils = require('./../../Common/sources/utils');
 const {consumeSavedState} = require('./savedState');
 const constants = require('./../../Common/sources/constants');
@@ -88,6 +89,10 @@ const cfgNewFileTemplate = config.get('services.CoAuthoring.server.newFileTempla
 const SAVE_TYPE_PART_START = 0;
 const SAVE_TYPE_COMPLETE = 2;
 const SAVE_TYPE_COMPLETE_ALL = 3;
+const SAVE_KEY_NONCE_BYTES = 16;
+const SAVE_KEY_MAC_LENGTH = 32;
+//save key handed out by addSaveKeyTaskCmd: '_' + random nonce + MAC over document, user and nonce (hex)
+const SAVE_KEY_REGEX = /^_([0-9a-f]{32})([0-9a-f]{32})$/;
 
 const clientStatsD = statsDClient.getClient();
 const redisKeyShutdown = cfgRedisPrefix + constants.REDIS_KEY_SHUTDOWN;
@@ -374,6 +379,46 @@ function* addRandomKeyTaskCmd(ctx, cmd) {
   //set saveKey as postfix to fix vulnerability with path traversal to docId or other files
   cmd.setSaveKey(task.key.substring(docId.length));
 }
+/**
+ * MAC that ties a save key nonce to the document and the user it was issued for.
+ * @param {operationContext.Context} ctx
+ * @param {string} docId
+ * @param {string} nonce
+ * @returns {Promise<string>}
+ */
+async function getSaveKeyMac(ctx, docId, nonce) {
+  const secret = await tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Session);
+  if (!secret) {
+    throw new Error('getSaveKeyMac: no session secret');
+  }
+  const data = JSON.stringify(['savekey', docId, ctx.userId ?? null, nonce]);
+  return crypto.createHmac('sha256', secret).update(data).digest('hex').substring(0, SAVE_KEY_MAC_LENGTH);
+}
+/**
+ * Issue the key a save in parts continues under. The client sends it back with every later part.
+ */
+function* addSaveKeyTaskCmd(ctx, cmd) {
+  const docId = cmd.getDocId();
+  const nonce = crypto.randomBytes(SAVE_KEY_NONCE_BYTES).toString('hex');
+  const saveKey = '_' + nonce + (yield getSaveKeyMac(ctx, docId, nonce));
+  //the key is already random, so no further bytes are appended (size 0); the task row reserves it
+  yield* taskResult.addRandomKeyTask(ctx, docId, docId + saveKey, 0);
+  cmd.setSaveKey(saveKey);
+}
+/**
+ * Accept only a save key that addSaveKeyTaskCmd issued for this document and user.
+ */
+function* checkSaveKey(ctx, cmd) {
+  const saveKey = cmd.getSaveKey();
+  const match = 'string' === typeof saveKey ? SAVE_KEY_REGEX.exec(saveKey) : null;
+  if (match) {
+    const mac = yield getSaveKeyMac(ctx, cmd.getDocId(), match[1]);
+    if (crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(mac))) {
+      return;
+    }
+  }
+  throw new Error(`saveParts: unexpected savekey: ${saveKey}`);
+}
 function addPasswordToCmd(ctx, cmd, docPasswordStr, originFormat) {
   const docPassword = sqlBase.DocumentPassword.prototype.getDocPassword(ctx, docPasswordStr);
   if (docPassword.current) {
@@ -427,8 +472,18 @@ function* saveParts(ctx, cmd, filename) {
     const saveIndex = parseInt(cmd.getSaveIndex()) || 1; //prevent path traversal
     filename = pathModule.basename(filename, ext) + saveIndex + ext;
   }
-  if ((SAVE_TYPE_PART_START === saveType || SAVE_TYPE_COMPLETE_ALL === saveType) && !cmd.getSaveKey()) {
-    yield* addRandomKeyTaskCmd(ctx, cmd);
+  //the name contains the client's format; storage treats '\\' like '/', so neither may appear
+  if (/[/\\]/.test(filename)) {
+    throw new Error(`saveParts: unexpected file name: ${filename}`);
+  }
+  //the save key names the folder the parts and the result go to: only a first part gets a new one,
+  //every other request must send back the key issued for this document and user
+  if (cmd.getSaveKey()) {
+    yield* checkSaveKey(ctx, cmd);
+  } else if (SAVE_TYPE_PART_START === saveType || SAVE_TYPE_COMPLETE_ALL === saveType) {
+    yield* addSaveKeyTaskCmd(ctx, cmd);
+  } else {
+    throw new Error(`saveParts: savetype ${saveType} without savekey`);
   }
   if (cmd.getUrl()) {
     result = true;
@@ -1123,7 +1178,7 @@ function* commandImgurls(ctx, conn, cmd, outputData) {
   const token = cmd.getTokenDownload();
   if (tenTokenEnableBrowser && token) {
     // allow requests without token
-    const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.Browser);
+    const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, constants.JWT_PURPOSE_BROWSER_IMGURLS);
     if (checkJwtRes.decoded) {
       //todo multiple url case
       if (checkJwtRes.decoded.images) {
@@ -1136,7 +1191,7 @@ function* commandImgurls(ctx, conn, cmd, outputData) {
       for (let i = 0; i < urls.length; ++i) {
         if (utils.canIncludeOutboxAuthorization(ctx, urls[i])) {
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-          authorizations[i] = [utils.fillJwtForRequest(ctx, {url: urls[i]}, secret, false)];
+          authorizations[i] = [utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_DOWNLOAD, {url: urls[i]}, secret, false)];
         }
       }
       isInJwtToken = true;
@@ -1184,7 +1239,12 @@ function* commandImgurls(ctx, conn, cmd, outputData) {
             }
           }
           //todo stream
-          const getRes = yield utils.downloadUrlPromise(ctx, urlSource, tenImageDownloadTimeout, tenImageSize, authorizations[i], isInJwtToken);
+          const getRes = yield utils.downloadUrlPromise(ctx, urlSource, {
+            timeout: tenImageDownloadTimeout,
+            limit: tenImageSize,
+            authorization: authorizations[i],
+            isInJwtToken
+          });
           data = getRes.body;
           urlParsed = urlModule.parse(urlSource);
         } catch (e) {
@@ -1793,7 +1853,11 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
     const forceSaveType = forceSave ? forceSave.getType() : commonDefines.c_oAscForceSaveTypes.Command;
     const forceSaveUserId = forceSave ? forceSave.getAuthorUserId() : undefined;
     const forceSaveUserIndex = forceSave ? forceSave.getAuthorUserIndex() : undefined;
-    const callbackUserIndex = forceSaveUserIndex || 0 === forceSaveUserIndex ? forceSaveUserIndex : userLastChangeIndex;
+    const hasForceSaveAuthor = forceSaveUserIndex || 0 === forceSaveUserIndex;
+    const callbackUserIndex = hasForceSaveAuthor ? forceSaveUserIndex : userLastChangeIndex;
+    const exactCallback =
+      hasForceSaveAuthor &&
+      (commonDefines.c_oAscForceSaveTypes.Button === forceSaveType || commonDefines.c_oAscForceSaveTypes.Form === forceSaveType);
     savedClaimId = getSavedClaimId(cmd);
     // One acceptance flag for the whole attempt, kept in step with the command
     // that a retry carries.
@@ -1848,7 +1912,8 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
     }
     if (row) {
       if (row.callback) {
-        uri = sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, callbackUserIndex);
+        //a user-initiated forcesave goes only to its author's callback; timers keep their existing fallback
+        uri = sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, callbackUserIndex, exactCallback);
         wopiParams = wopiClient.parseWopiCallback(ctx, uri, row.callback);
       }
       if (row.baseurl) {
@@ -2513,12 +2578,12 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
 function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, isModifiedByUser, isAutosave, isExitSave) {
   let res = '{"error": 1}';
   const metadata = yield storage.headObject(ctx, savePathDoc);
-  const streamObj = yield storage.createReadStream(ctx, savePathDoc);
+  const streamFactory = () => storage.createReadStream(ctx, savePathDoc);
   const postRes = yield wopiClient.putFile(
     ctx,
     wopiParams,
     null,
-    streamObj.readStream,
+    streamFactory,
     metadata.ContentLength,
     userLastChangeId,
     isModifiedByUser,
@@ -2684,7 +2749,7 @@ exports.downloadAs = function (req, res) {
       if (tenTokenEnableBrowser || cmd.getTokenDownload() || cmd.getTokenSession()) {
         let isValidJwt = false;
         if (cmd.getTokenDownload()) {
-          const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenDownload(), commonDefines.c_oAscSecretType.Browser);
+          const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenDownload(), constants.JWT_PURPOSE_BROWSER_DOWNLOADAS);
           if (checkJwtRes.decoded) {
             isValidJwt = true;
             cmd.setFormat(checkJwtRes.decoded.fileType);
@@ -2694,7 +2759,7 @@ exports.downloadAs = function (req, res) {
             ctx.logger.warn('Error downloadAs jwt: %s', checkJwtRes.description);
           }
         } else {
-          const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenSession(), commonDefines.c_oAscSecretType.Session);
+          const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenSession(), constants.JWT_PURPOSE_EDITOR_SESSION);
           if (checkJwtRes.decoded) {
             const decoded = checkJwtRes.decoded;
             const doc = checkJwtRes.decoded.document;
@@ -2772,11 +2837,11 @@ exports.saveFile = function (req, res) {
       ctx.logger.debug('Start saveFile');
 
       let isValidJwt = false;
-      const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenSession(), commonDefines.c_oAscSecretType.Session);
+      const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenSession(), constants.JWT_PURPOSE_EDITOR_SESSION);
       if (checkJwtRes.decoded) {
         const doc = checkJwtRes.decoded.document;
         const edit = checkJwtRes.decoded.editorConfig;
-        if (doc.ds_encrypted && !edit.ds_view && !edit.ds_isCloseCoAuthoring) {
+        if (doc.ds_encrypted && 'view' !== edit.mode && !edit.ds_view && !edit.ds_isCloseCoAuthoring) {
           isValidJwt = true;
           docId = doc.key;
           cmd.setDocId(doc.key);
@@ -2817,13 +2882,14 @@ function getPrintFileUrl(ctx, docId, baseUrl, filename) {
     const tenTokenSessionExpires = ms(ctx.getCfg('services.CoAuthoring.token.session.expires', cfgTokenSessionExpires));
 
     baseUrl = utils.checkBaseUrl(ctx, baseUrl);
-    const payload = {document: {key: docId}};
+    const payload = {document: {key: docId}, ds_tokenType: 'printfile'};
+    // signed with a key derived for printfile, so this token cannot be replayed on any other session sink
     const token = yield docsCoServer.signToken(
       ctx,
+      constants.JWT_PURPOSE_PRINT_FILE,
       payload,
       tenTokenSessionAlgorithm,
-      tenTokenSessionExpires / 1000,
-      commonDefines.c_oAscSecretType.Session
+      tenTokenSessionExpires / 1000
     );
     //while save printed file Chrome's extension seems to rely on the resource name set in the URI https://stackoverflow.com/a/53593453
     //replace '/' with %2f before encodeURIComponent becase nginx determine %2f as '/' and get wrong system path
@@ -2860,10 +2926,11 @@ exports.printFile = function (req, res) {
       ctx.setDocId(docId);
       ctx.logger.info('Start printFile');
 
-      const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.Session);
+      // content checks stay next to the key check: the derived key proves who signed it, docId and ds_tokenType prove what it authorizes
+      const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, constants.JWT_PURPOSE_PRINT_FILE);
       if (checkJwtRes.decoded) {
-        const docIdBase = checkJwtRes.decoded.document.key;
-        if (!docId.startsWith(docIdBase)) {
+        const docIdBase = checkJwtRes.decoded.document?.key;
+        if (docId !== docIdBase || checkJwtRes.decoded.ds_tokenType !== 'printfile') {
           ctx.logger.warn('Error printFile jwt: description = %s', 'access deny');
           res.sendStatus(403);
           return;
@@ -2931,41 +2998,45 @@ exports.downloadFile = function (req, res) {
 
       let authorization;
       let isInJwtToken = false;
+      // marks the download as a wopi source, whose destination and redirect hops the wopi egress boundary judges
+      let isWopiSource = false;
+      let wopiKind;
+      let wopiAccessToken;
       let errorDescription;
       let headers, fromTemplate, requestedTemplateExt;
-      const authRes = yield docsCoServer.getRequestParams(ctx, req);
+      // download accepts WOPI/changesUrl/document shapes, so it is a choke point only (not marker-guarded); see checkJwtPurpose
+      const authRes = yield docsCoServer.getRequestParams(ctx, req, constants.JWT_PURPOSE_DOWNLOAD);
       if (authRes.code === constants.NO_ERROR) {
         const decoded = authRes.params;
-        if (decoded.changesUrl) {
-          url = decoded.changesUrl;
-          isInJwtToken = true;
-        } else if (decoded.document && -1 !== tenDownloadFileAllowExt.indexOf(decoded.document.fileType)) {
-          url = decoded.document.url;
-          isInJwtToken = true;
-        } else if (decoded.url && -1 !== tenDownloadFileAllowExt.indexOf(decoded.fileType)) {
-          url = decoded.url;
-          isInJwtToken = true;
+        // isInJwtToken lets the download skip the private-address filter, so it must mean "this url was signed", not "some token verified"
+        const signed = authRes.signedParams;
+        if (wopiClient.isWopiJwtToken(decoded) && !wopiClient.isWopiJwtToken(signed)) {
+          // the WOPI editor always signs fileInfo, so an unsigned one is not taken
+          errorDescription = 'access deny';
         } else if (wopiClient.isWopiJwtToken(decoded)) {
           if (decoded.fileInfo.Size === 0) {
             //editnew case
             requestedTemplateExt = pathModule.extname(decoded.fileInfo.BaseFileName).substring(1);
             fromTemplate = newFileTemplateUtils.getNewFileTemplateExt(requestedTemplateExt);
           } else {
-            ({url, headers} = yield wopiUtils.getWopiFileUrl(ctx, decoded.fileInfo, decoded.userAuth));
-            const filterStatus = yield wopiClient.checkIpFilter(ctx, url);
-            if (0 === filterStatus) {
-              //todo false? (true because it passed checkIpFilter for wopi)
-              //todo use directIfIn
-              isInJwtToken = true;
-            } else {
-              errorDescription = 'access deny';
-            }
+            // a wopi source is attacker-supplied, so "we signed it" is not proof of trust; the boundary judges the destination and every hop
+            ({url, headers, kind: wopiKind, access_token: wopiAccessToken} = yield wopiUtils.getWopiFileUrl(ctx, decoded.fileInfo, decoded.userAuth));
+            isWopiSource = true;
           }
+        } else if (decoded.changesUrl) {
+          url = decoded.changesUrl;
+          isInJwtToken = signed.changesUrl === url;
+        } else if (decoded.document && -1 !== tenDownloadFileAllowExt.indexOf(decoded.document.fileType)) {
+          url = decoded.document.url;
+          isInJwtToken = !!signed.document && signed.document.url === url;
+        } else if (decoded.url && -1 !== tenDownloadFileAllowExt.indexOf(decoded.fileType)) {
+          url = decoded.url;
+          isInJwtToken = signed.url === url;
         } else if (!tenTokenEnableBrowser) {
           //todo token required
           if (decoded.url) {
             url = decoded.url;
-            isInJwtToken = true;
+            isInJwtToken = signed.url === url;
           }
         } else {
           errorDescription = 'access deny';
@@ -2978,22 +3049,33 @@ exports.downloadFile = function (req, res) {
         res.sendStatus(403);
         return;
       }
+      // a partially signed or malformed token can leave no usable source, and url.parse would then answer with a parser error instead of a refusal
+      // provenance was established for this url only, so a privileged fetch must not follow a redirect to one nobody signed
+      const beforeRedirect = isInJwtToken ? utils.blockPrivilegedRedirect : undefined;
+      if (!fromTemplate && ('string' !== typeof url || 0 === url.length)) {
+        ctx.logger.warn('Error downloadFile: the request resolved to no source url');
+        res.sendStatus(403);
+        return;
+      }
       if (fromTemplate) {
         ctx.logger.debug('downloadFile from file template: requested=%s template=%s', requestedTemplateExt, fromTemplate);
         const locale = constants.TEMPLATES_DEFAULT_LOCALE;
         const fileTemplatePath = pathModule.join(tenNewFileTemplate, locale, 'new.' + fromTemplate);
         res.sendFile(pathModule.resolve(fileTemplatePath));
       } else {
-        if (utils.canIncludeOutboxAuthorization(ctx, url)) {
+        // our own credential travels with the request, so it may only be attached to a url the token named
+        if (isInJwtToken && utils.canIncludeOutboxAuthorization(ctx, url)) {
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-          authorization = utils.fillJwtForRequest(ctx, {url}, secret, false);
+          authorization = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_DOWNLOAD, {url}, secret, false);
         }
-        const urlParsed = urlModule.parse(url);
-        const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
-        if (0 !== filterStatus) {
-          ctx.logger.warn('Error downloadFile checkIpFilter error: url = %s', url);
-          res.sendStatus(filterStatus);
-          return;
+        if (!isWopiSource) {
+          const urlParsed = urlModule.parse(url);
+          const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
+          if (0 !== filterStatus) {
+            ctx.logger.warn('Error downloadFile checkIpFilter error: url = %s', url);
+            res.sendStatus(filterStatus);
+            return;
+          }
         }
 
         if (req.get('Range')) {
@@ -3003,16 +3085,16 @@ exports.downloadFile = function (req, res) {
           headers['Range'] = req.get('Range');
         }
 
-        const downloadResult = yield utils.downloadUrlPromise(
-          ctx,
-          url,
-          tenDownloadTimeout,
-          tenDownloadMaxBytes,
+        const downloadOptions = {
+          timeout: tenDownloadTimeout,
+          limit: tenDownloadMaxBytes,
           authorization,
           isInJwtToken,
-          headers,
-          true
-        );
+          returnStream: true
+        };
+        const downloadResult = yield isWopiSource
+          ? wopiEgress.download(ctx, url, {...downloadOptions, headers, kind: wopiKind, access_token: wopiAccessToken})
+          : utils.downloadUrlPromise(ctx, url, {...downloadOptions, headers, beforeRedirect});
         const response = downloadResult.response;
         stream = downloadResult.stream;
         // Sanitize Content-Disposition by removing control chars (prevents CRLF/header injection)
@@ -3133,15 +3215,16 @@ async function processWopiSaveAs(ctx, cmd) {
     const suggestedExt = `.${formatChecker.getStringFromFormat(cmd.getOutputFormat())}`;
     const suggestedTarget = cmd.getSaveAsPath();
     const storageFilePath = `${cmd.getDocId()}${cmd.getSaveKey()}/${cmd.getOutputPath()}`;
-    const stream = await storage.createReadStream(ctx, storageFilePath);
+    const metadata = await storage.headObject(ctx, storageFilePath);
+    const streamFactory = () => storage.createReadStream(ctx, storageFilePath);
     const {wopiSrc, access_token} = info.wopiParams.userAuth;
     res = await wopiClient.putRelativeFile(
       ctx,
       wopiSrc,
       access_token,
       null,
-      stream.readStream,
-      stream.contentLength,
+      streamFactory,
+      metadata.ContentLength,
       suggestedExt,
       suggestedTarget,
       false

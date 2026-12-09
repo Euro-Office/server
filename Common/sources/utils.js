@@ -270,14 +270,130 @@ function getContentDisposition(opt_filename, opt_useragent, opt_type) {
 }
 exports.getContentDisposition = getContentDisposition;
 
+const HTTP_PROTOCOLS = ['http:', 'https:'];
+// Characters that survive URL parsing but that a server or gateway may resolve differently, routing the
+// request outside the allowed path: encoded dot, slash or backslash, an encoded percent (decoded twice
+// it becomes one of those), and the semicolon of path parameters (Tomcat and Spring resolve "..;" to "..").
+// This is the set Spring Security's StrictHttpFirewall rejects by default.
+const AMBIGUOUS_PATH_CHARS = /%2e|%2f|%5c|%25|%3b|;/i;
+
+/**
+ * Checks whether target is base itself or below it.
+ * Compares the parsed origin (scheme, host, port) exactly and the path on whole segments instead of
+ * raw string prefixes, so "https://a.example.com@169.254.169.254/", "https://a.example.com.attacker.net/",
+ * "https://a.example.com:4431/" or "https://a.example.com/v1beta" are not under "https://a.example.com/v1".
+ * target must be an http(s) URL without userinfo. Below a path-scoped base, paths with AMBIGUOUS_PATH_CHARS are refused.
+ * base is only parsed, not validated: callers check their own config values (see parseAllowListEntry).
+ * Both are parsed with WHATWG URL, the same parser axios uses for the request, so pass target in the
+ * form that is sent, i.e. after the URI.serialize(URI.parse()) pass of the request helpers.
+ * @param {string} target - The request URL.
+ * @param {string|URL} base - The base URL.
+ * @returns {boolean}
+ */
+function isUrlUnderBase(target, base) {
+  let baseUrl;
+  let targetUrl;
+  try {
+    baseUrl = base instanceof URL ? base : new URL(base);
+    targetUrl = new URL(target);
+  } catch (_) {
+    return false;
+  }
+  if (!HTTP_PROTOCOLS.includes(targetUrl.protocol) || targetUrl.username || targetUrl.password) {
+    return false;
+  }
+  if (targetUrl.origin !== baseUrl.origin) {
+    return false;
+  }
+  const basePath = baseUrl.pathname;
+  // Root path means the whole origin is allowed.
+  if (basePath === '/') {
+    return true;
+  }
+  if (AMBIGUOUS_PATH_CHARS.test(targetUrl.pathname)) {
+    return false;
+  }
+  if (targetUrl.pathname === basePath) {
+    return true;
+  }
+  const boundary = basePath.endsWith('/') ? basePath : basePath + '/';
+  return targetUrl.pathname.startsWith(boundary);
+}
+exports.isUrlUnderBase = isUrlUnderBase;
+
+/**
+ * Parses an externalRequest.directIfIn.allowList entry.
+ * An entry must be an absolute http(s) URL. Its origin (scheme, host, port) and path are used.
+ * Entries without a scheme (e.g. "nc.example.com"), with another scheme, with userinfo,
+ * a query or a fragment are invalid and match nothing.
+ * @param {string} allowEntry - The allowList entry.
+ * @returns {URL|null} The parsed entry, or null when it is invalid.
+ */
+function parseAllowListEntry(allowEntry) {
+  if (typeof allowEntry !== 'string') {
+    return null;
+  }
+  let entry;
+  try {
+    entry = new URL(allowEntry);
+  } catch (_) {
+    return null;
+  }
+  if (!HTTP_PROTOCOLS.includes(entry.protocol) || entry.username || entry.password || entry.search || entry.hash) {
+    return null;
+  }
+  return entry;
+}
+
+/**
+ * Checks whether uri is covered by an allowList entry: the entry must be valid (parseAllowListEntry)
+ * and uri under it (isUrlUnderBase).
+ * @param {string} uri - The request URL.
+ * @param {string} allowEntry - The allowList entry.
+ * @returns {boolean}
+ */
+function isUrlInAllowList(uri, allowEntry) {
+  const entry = parseAllowListEntry(allowEntry);
+  return !!entry && isUrlUnderBase(uri, entry);
+}
+exports.isUrlInAllowList = isUrlInAllowList;
+
+// allowList arrays already checked for invalid entries. getCfg returns the cached config object,
+// so the check and its warning run once per config load instead of on every request.
+const checkedAllowLists = new WeakSet();
+
+/**
+ * Logs once per allowList array which entries are invalid and match nothing.
+ * Only the indexes are logged, since an entry may contain credentials.
+ * @param {operationContext.Context} ctx - The operation context.
+ * @param {Array} allowList - externalRequest.directIfIn.allowList.
+ */
+function warnInvalidAllowListEntries(ctx, allowList) {
+  if (checkedAllowLists.has(allowList)) {
+    return;
+  }
+  checkedAllowLists.add(allowList);
+  const invalidIndexes = [];
+  allowList.forEach((allowEntry, index) => {
+    if (!parseAllowListEntry(allowEntry)) {
+      invalidIndexes.push(index);
+    }
+  });
+  if (invalidIndexes.length > 0) {
+    ctx.logger.warn(
+      'isAllowDirectRequest ignores externalRequest.directIfIn.allowList entries at indexes %j: they are not absolute http(s) URLs without userinfo, query or fragment',
+      invalidIndexes
+    );
+  }
+}
+
 function isAllowDirectRequest(ctx, uri, isInJwtToken) {
   let res = false;
   const tenExternalRequestDirectIfIn = ctx.getCfg('externalRequest.directIfIn', cfgExternalRequestDirectIfIn);
   const allowList = tenExternalRequestDirectIfIn.allowList;
   if (allowList.length > 0) {
-    const allowIndex = allowList.findIndex(allowPrefix => {
-      return uri.startsWith(allowPrefix);
-    }, uri);
+    warnInvalidAllowListEntries(ctx, allowList);
+    const allowIndex = allowList.findIndex(allowEntry => isUrlInAllowList(uri, allowEntry));
     res = -1 !== allowIndex;
     ctx.logger.debug('isAllowDirectRequest check allow list res=%s', res);
   } else if (tenExternalRequestDirectIfIn.jwtToken) {
@@ -286,22 +402,76 @@ function isAllowDirectRequest(ctx, uri, isInJwtToken) {
   }
   return res;
 }
-function addExternalRequestOptions(ctx, uri, isInJwtToken, options, httpAgentOptions, httpsAgentOptions) {
+exports.isAllowDirectRequest = isAllowDirectRequest;
+// an ipv4-mapped ipv6 address is the same host as its ipv4 form, so callers compare and classify the ipv4 one
+function classifyAddress(address) {
+  if (!ipaddr.isValid(address)) {
+    return undefined;
+  }
+  let parsed = ipaddr.parse(address);
+  if ('ipv6' === parsed.kind() && parsed.isIPv4MappedAddress()) {
+    parsed = parsed.toIPv4Address();
+  }
+  const range = parsed.range();
+  return {normalized: parsed.toString(), range, isPublic: 'unicast' === range};
+}
+exports.classifyAddress = classifyAddress;
+// the agent checks allowIPAddressList before its own meta, private and deny checks, so this is the last line against a caller lifting one of those
+const NEVER_LIFTED_RANGES = new Set(['linkLocal', 'unspecified', 'broadcast', 'multicast']);
+function toLiftedAddressList(ctx, addresses, denyIPAddressList) {
+  const denied = new Set((denyIPAddressList ?? []).map(address => classifyAddress(address)?.normalized ?? address));
+  return (addresses ?? []).filter(address => {
+    const info = classifyAddress(address);
+    if (!info || NEVER_LIFTED_RANGES.has(info.range) || denied.has(info.normalized)) {
+      ctx.logger.warn('addExternalRequestOptions refuses to lift the private-ip filter for address = %s', address);
+      return false;
+    }
+    return true;
+  });
+}
+function addExternalRequestOptions(ctx, uri, isInJwtToken, options, httpAgentOptions, httpsAgentOptions, opt_filterAllowIPs) {
   let res = false;
   const tenExternalRequestAction = ctx.getCfg('externalRequest.action', cfgExternalRequestAction);
   const tenRequestFilteringAgent = ctx.getCfg('services.CoAuthoring.request-filtering-agent', cfgRequesFilteringAgent);
   if (isAllowDirectRequest(ctx, uri, isInJwtToken)) {
     res = true;
+    // A direct request uses plain agents, which follow-redirects reuses for every hop.
+    // Check each redirect target again and apply the externalRequest.action rules to hops outside the allow list.
+    options.beforeRedirect = redirectOptions => {
+      if (isAllowDirectRequest(ctx, redirectOptions.href, isInJwtToken)) {
+        return;
+      }
+      if (!tenExternalRequestAction.allow) {
+        throw new Error('Block external request. See externalRequest config options');
+      }
+      if (tenExternalRequestAction.proxyUrl) {
+        // The proxy is configured per request by axios and cannot be added to a hop of a direct request.
+        throw new Error('Block redirect of a direct request to a URL that needs the proxy. See externalRequest config options');
+      }
+      if (tenExternalRequestAction.blockPrivateIP) {
+        redirectOptions.agents = {
+          http: new RequestFilteringHttpAgent({...httpAgentOptions, ...tenRequestFilteringAgent}),
+          https: new RequestFilteringHttpsAgent({...httpsAgentOptions, ...tenRequestFilteringAgent})
+        };
+      }
+    };
   } else if (tenExternalRequestAction.allow) {
     res = true;
     if (tenExternalRequestAction.blockPrivateIP) {
+      const filteringOptions = {...tenRequestFilteringAgent};
+      // addresses the caller has already judged, lifted for this request only
+      const lifted = toLiftedAddressList(ctx, opt_filterAllowIPs, tenRequestFilteringAgent.denyIPAddressList);
+      if (lifted.length > 0) {
+        filteringOptions.allowIPAddressList = [...(filteringOptions.allowIPAddressList ?? []), ...lifted];
+        ctx.logger.debug('addExternalRequestOptions allowIPAddressList=%j', filteringOptions.allowIPAddressList);
+      }
       options.httpsAgent = new RequestFilteringHttpsAgent({
         ...httpsAgentOptions,
-        ...tenRequestFilteringAgent
+        ...filteringOptions
       });
       options.httpAgent = new RequestFilteringHttpAgent({
         ...httpAgentOptions,
-        ...tenRequestFilteringAgent
+        ...filteringOptions
       });
     }
     if (tenExternalRequestAction.proxyUrl) {
@@ -329,6 +499,22 @@ function addExternalRequestOptions(ctx, uri, isInJwtToken, options, httpAgentOpt
   }
   return res;
 }
+// The caller's handler runs first, so its own error (e.g. a WOPI redirect it intercepts) wins; then the hop check
+// addExternalRequestOptions sets for a direct request. Either one stops the hop by throwing.
+function chainBeforeRedirect(callerHandler, egressHandler) {
+  if (!callerHandler || !egressHandler) {
+    return callerHandler || egressHandler;
+  }
+  return (redirectOptions, responseDetails, requestDetails) => {
+    callerHandler(redirectOptions, responseDetails, requestDetails);
+    egressHandler(redirectOptions, responseDetails, requestDetails);
+  };
+}
+// Canonicalize an external URI with the serializer the egress layer applies, so callers match on the exact bytes that will be fetched.
+function normalizeExternalUri(uri) {
+  return URI.serialize(URI.parse(uri));
+}
+exports.normalizeExternalUri = normalizeExternalUri;
 /*
  * @param {object} options - The options object to modify.
  */
@@ -346,22 +532,28 @@ function changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, htt
   }
 }
 /*
- * Download a URL and return the response.
+ * Downloads a URL and returns the response.
  * @param {operationContext.Context} ctx - The operation context.
  * @param {string} uri - The URL to download.
- * @param {object} optTimeout - Optional timeout configuration.
- * @param {number} optLimit - Optional limit on the size of the response.
- * @param {string} opt_Authorization - Optional authorization header.
- * @param {boolean} opt_filterPrivate - Optional flag to filter private requests.
- * @param {object} opt_headers - Optional headers to include in the request.
- * @param {boolean} opt_returnStream - Optional flag to return stream.
- * @returns {Promise<{response: axios.AxiosResponse, sha256: string|null, body: Buffer|null, stream: NodeJS.ReadableStream|null}>} - A promise that resolves to object containing response, sha256 hash, and body (null if opt_streamWriter is provided).
+ * @param {object} [opts] - Options.
+ * @param {object} [opts.timeout] - Timeout config: `wholeCycle` and `connectionAndInactivity` duration strings.
+ * @param {number} [opts.limit] - Max response size in bytes.
+ * @param {string} [opts.authorization] - Authorization token added to the outbox header.
+ * @param {boolean} [opts.isInJwtToken] - Whether the URL originates from a JWT token (bypasses private IP filter).
+ * @param {object} [opts.headers] - Additional request headers.
+ * @param {boolean} [opts.returnStream] - Return a readable stream instead of buffering the body.
+ * @param {Function} [opts.beforeRedirect] - Called before following a redirect; throw to cancel.
+ * @returns {Promise<{response: axios.AxiosResponse, body: Buffer|null, stream: NodeJS.ReadableStream|null}>}
  */
-async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorization, opt_filterPrivate, opt_headers, opt_returnStream) {
+async function downloadUrlPromise(
+  ctx,
+  uri,
+  {timeout, limit, authorization, isInJwtToken, headers: extraHeaders, returnStream, beforeRedirect, maxRedirects, filterAllowIPs} = {}
+) {
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
   const tenTokenOutboxHeader = ctx.getCfg('services.CoAuthoring.token.outbox.header', cfgTokenOutboxHeader);
   const tenTokenOutboxPrefix = ctx.getCfg('services.CoAuthoring.token.outbox.prefix', cfgTokenOutboxPrefix);
-  const sizeLimit = optLimit || Number.MAX_VALUE;
+  const sizeLimit = limit || Number.MAX_VALUE;
   uri = URI.serialize(URI.parse(uri));
   const options = config.util.cloneDeep(tenTenantRequestDefaults);
 
@@ -370,7 +562,7 @@ async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorizat
   const httpAgentOptions = {...http.globalAgent.options, ...options};
   changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, httpsAgentOptions);
 
-  if (!addExternalRequestOptions(ctx, uri, opt_filterPrivate, options, httpAgentOptions, httpsAgentOptions)) {
+  if (!addExternalRequestOptions(ctx, uri, isInJwtToken, options, httpAgentOptions, httpsAgentOptions, filterAllowIPs)) {
     throw new Error('Block external request. See externalRequest config options');
   }
 
@@ -380,11 +572,11 @@ async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorizat
   }
 
   const headers = {...options.headers};
-  if (opt_Authorization) {
-    headers[tenTokenOutboxHeader] = tenTokenOutboxPrefix + opt_Authorization;
+  if (authorization) {
+    headers[tenTokenOutboxHeader] = tenTokenOutboxPrefix + authorization;
   }
-  if (opt_headers) {
-    Object.assign(headers, opt_headers);
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
   }
 
   const axiosConfig = {
@@ -393,8 +585,10 @@ async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorizat
     method: 'GET',
     responseType: 'stream',
     headers,
-    signal: optTimeout?.wholeCycle && AbortSignal.timeout ? AbortSignal.timeout(ms(optTimeout.wholeCycle)) : undefined,
-    timeout: optTimeout?.connectionAndInactivity ? ms(optTimeout.connectionAndInactivity) : undefined
+    signal: timeout?.wholeCycle && AbortSignal.timeout ? AbortSignal.timeout(ms(timeout.wholeCycle)) : undefined,
+    timeout: timeout?.connectionAndInactivity ? ms(timeout.connectionAndInactivity) : undefined,
+    beforeRedirect: chainBeforeRedirect(beforeRedirect, options.beforeRedirect),
+    ...(maxRedirects !== undefined && {maxRedirects})
   };
   try {
     const response = await axios(axiosConfig);
@@ -414,10 +608,8 @@ async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorizat
       response.data.destroy(error);
       throw error;
     }
-    const limitedStream = new SizeLimitStream(optLimit);
-    if (opt_returnStream) {
-      // When returning a stream, we'll return the response for the caller to handle streaming
-      // The content-length check is already done above
+    const limitedStream = new SizeLimitStream(limit);
+    if (returnStream) {
       return {response, sha256: null, body: null, stream: response.data.pipe(limitedStream)};
     }
 
@@ -432,12 +624,19 @@ async function downloadUrlPromise(ctx, uri, optTimeout, optLimit, opt_Authorizat
     }
     if (err.status) {
       err.statusCode = err.status;
+    } else if (!err.statusCode) {
+      // Unwrap cause chain: AxiosError.cause → RedirectionError.cause → original error with statusCode
+      err.statusCode = err.cause?.statusCode ?? err.cause?.cause?.statusCode;
     }
     throw err;
   }
 }
 
-async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSize, optTimeout, opt_Authorization, opt_isInJwtToken, opt_headers) {
+async function postRequestPromise(
+  ctx,
+  uri,
+  {data, dataStream, dataSize, timeout, authorization, isInJwtToken, headers: extraHeaders, beforeRedirect, maxRedirects, filterAllowIPs} = {}
+) {
   const tenTenantRequestDefaults = ctx.getCfg('services.CoAuthoring.requestDefaults', cfgRequestDefaults);
   const tenTokenOutboxHeader = ctx.getCfg('services.CoAuthoring.token.outbox.header', cfgTokenOutboxHeader);
   const tenTokenOutboxPrefix = ctx.getCfg('services.CoAuthoring.token.outbox.prefix', cfgTokenOutboxPrefix);
@@ -448,7 +647,7 @@ async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSi
   const httpAgentOptions = {...http.globalAgent.options, ...options};
   changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, httpsAgentOptions);
 
-  if (!addExternalRequestOptions(ctx, uri, opt_isInJwtToken, options, httpAgentOptions, httpsAgentOptions)) {
+  if (!addExternalRequestOptions(ctx, uri, isInJwtToken, options, httpAgentOptions, httpsAgentOptions, filterAllowIPs)) {
     throw new Error('Block external request. See externalRequest config options');
   }
 
@@ -458,19 +657,19 @@ async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSi
   }
 
   const headers = {...options.headers};
-  if (opt_Authorization) {
-    headers[tenTokenOutboxHeader] = tenTokenOutboxPrefix + opt_Authorization;
+  if (authorization) {
+    headers[tenTokenOutboxHeader] = tenTokenOutboxPrefix + authorization;
   }
-  if (opt_headers) {
-    Object.assign(headers, opt_headers);
+  if (extraHeaders) {
+    Object.assign(headers, extraHeaders);
   }
-  if (undefined !== postDataSize) {
+  if (undefined !== dataSize) {
     //If no Content-Length is set, data will automatically be encoded in HTTP Chunked transfer encoding,
     //so that server knows when the data ends. The Transfer-Encoding: chunked header is added.
     //https://nodejs.org/api/http.html#requestwritechunk-encoding-callback
     //issue with Transfer-Encoding: chunked wopi and sharepoint 2019
     //https://community.alteryx.com/t5/Dev-Space/Download-Tool-amp-Microsoft-SharePoint-Chunked-Request-Error/td-p/735824
-    headers['Content-Length'] = postDataSize;
+    headers['Content-Length'] = dataSize;
   }
 
   const axiosConfig = {
@@ -478,31 +677,33 @@ async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSi
     url: uri,
     method: 'POST',
     headers,
-    signal: optTimeout?.wholeCycle && AbortSignal.timeout ? AbortSignal.timeout(ms(optTimeout.wholeCycle)) : undefined,
-    timeout: optTimeout?.connectionAndInactivity ? ms(optTimeout.connectionAndInactivity) : undefined
+    signal: timeout?.wholeCycle && AbortSignal.timeout ? AbortSignal.timeout(ms(timeout.wholeCycle)) : undefined,
+    timeout: timeout?.connectionAndInactivity ? ms(timeout.connectionAndInactivity) : undefined,
+    beforeRedirect: chainBeforeRedirect(beforeRedirect, options.beforeRedirect),
+    ...(maxRedirects !== undefined && {maxRedirects})
   };
 
-  if (postData) {
-    axiosConfig.data = postData;
-  } else if (postDataStream) {
-    axiosConfig.data = postDataStream;
+  if (data) {
+    axiosConfig.data = data;
+  } else if (dataStream) {
+    axiosConfig.data = dataStream;
   }
 
   try {
     const response = await axios(axiosConfig);
-    const {status, headers, data} = response;
+    const {status, headers, data: responseData} = response;
 
     if (status === 200 || status === 204) {
       return {
         response: {
           statusCode: status,
           headers,
-          body: data
+          body: responseData
         },
-        body: JSON.stringify(data)
+        body: JSON.stringify(responseData)
       };
     } else {
-      const error = new Error(`Error response: statusCode:${status}; headers:${JSON.stringify(headers)}; body:\r\n${data}`);
+      const error = new Error(`Error response: statusCode:${status}; headers:${JSON.stringify(headers)}; body:\r\n${responseData}`);
       error.status = status;
       error.response = response;
       throw error;
@@ -515,6 +716,9 @@ async function postRequestPromise(ctx, uri, postData, postDataStream, postDataSi
     }
     if (err.status) {
       err.statusCode = err.status;
+    } else if (!err.statusCode) {
+      // Unwrap cause chain: AxiosError.cause → RedirectionError.cause → original error with statusCode
+      err.statusCode = err.cause?.statusCode ?? err.cause?.cause?.statusCode;
     }
     throw err;
   }
@@ -597,6 +801,9 @@ async function httpRequest(ctx, method, uri, opt_headers, opt_body, opt_timeout,
     }
     if (err.status) {
       err.statusCode = err.status;
+    } else if (!err.statusCode) {
+      // Unwrap cause chain: AxiosError.cause → RedirectionError.cause → original error with statusCode
+      err.statusCode = err.cause?.statusCode ?? err.cause?.cause?.statusCode;
     }
     throw err;
   }
@@ -1004,29 +1211,37 @@ function pipeHttpStreams(from, to) {
   });
 }
 exports.pipeHttpStreams = pipeHttpStreams;
-function checkIpFilter(ctx, ipString, opt_hostname) {
+// report the rule that matched, so callers can tell an explicit admin allow from "no rule matched"
+function checkIpFilterDetailed(ctx, ipString, opt_hostname) {
   const tenIpFilterRules = ctx.getCfg('services.CoAuthoring.ipfilter.rules', cfgIpFilterRules);
 
   let status = 0;
+  let matchedRule;
   let ip4;
   let ip6;
+  let ip6Short;
   if (ipaddr.isValid(ipString)) {
     const ip = ipaddr.parse(ipString);
+    let ip6Address;
     if ('ipv6' === ip.kind()) {
+      ip6Address = ip;
       if (ip.isIPv4MappedAddress()) {
         ip4 = ip.toIPv4Address().toString();
       }
-      ip6 = ip.toNormalizedString();
     } else {
       ip4 = ip.toString();
-      ip6 = ip.toIPv4MappedAddress().toNormalizedString();
+      ip6Address = ip.toIPv4MappedAddress();
     }
+    // an administrator writes ::1, not its expanded form, so a rule is matched against both spellings of the same address
+    ip6 = ip6Address.toNormalizedString();
+    ip6Short = ip6Address.toString();
   }
 
   for (let i = 0; i < tenIpFilterRules.length; ++i) {
     const rule = tenIpFilterRules[i];
     const exp = getIpFilterRule(rule.address);
-    if ((opt_hostname && exp.test(opt_hostname)) || (ip4 && exp.test(ip4)) || (ip6 && exp.test(ip6))) {
+    if ((opt_hostname && exp.test(opt_hostname)) || (ip4 && exp.test(ip4)) || (ip6 && exp.test(ip6)) || (ip6Short && exp.test(ip6Short))) {
+      matchedRule = rule;
       if (!rule.allowed) {
         const tenIpFilterErrorCode = ctx.getCfg('services.CoAuthoring.ipfilter.errorcode', cfgIpFilterErrorCode);
         status = tenIpFilterErrorCode;
@@ -1034,7 +1249,11 @@ function checkIpFilter(ctx, ipString, opt_hostname) {
       break;
     }
   }
-  return status;
+  return {status, matchedRule};
+}
+exports.checkIpFilterDetailed = checkIpFilterDetailed;
+function checkIpFilter(ctx, ipString, opt_hostname) {
+  return checkIpFilterDetailed(ctx, ipString, opt_hostname).status;
 }
 exports.checkIpFilter = checkIpFilter;
 function* checkHostFilter(ctx, hostname) {
@@ -1100,6 +1319,38 @@ function isEmptyObject(val) {
   return !(val && Object.keys(val).length);
 }
 exports.isEmptyObject = isEmptyObject;
+// Overlay a verified JWT's claims onto a params object: base claims first, then payload, then query win.
+// JSON.parse gives `__proto__` as an own property and Object.assign writes it through the setter, so a token carrying one would install
+// inherited fields that Object.keys and every gate rule miss while the consumer reads them as ordinary values.
+const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+function assignOwnSafe(target, source) {
+  for (const key of Object.keys(source)) {
+    if (!UNSAFE_MERGE_KEYS.has(key)) {
+      target[key] = source[key];
+    }
+  }
+  return target;
+}
+// A signed url authorizes that url and nothing further, so a privileged fetch must not follow a redirect: the target is not signed,
+// and the direct-request exemption granted for the first hop would carry over to it.
+function blockPrivilegedRedirect(_options, responseDetails) {
+  const err = new Error(`redirect ${responseDetails.statusCode} blocked for a url whose privileges cannot follow it`);
+  err.statusCode = responseDetails.statusCode;
+  throw err;
+}
+exports.blockPrivilegedRedirect = blockPrivilegedRedirect;
+exports.assignOwnSafe = assignOwnSafe;
+function mergeJwtDecodedParams(target, decoded) {
+  assignOwnSafe(target, decoded);
+  if (!isEmptyObject(decoded.payload)) {
+    assignOwnSafe(target, decoded.payload);
+  }
+  if (!isEmptyObject(decoded.query)) {
+    assignOwnSafe(target, decoded.query);
+  }
+  return target;
+}
+exports.mergeJwtDecodedParams = mergeJwtDecodedParams;
 function getSecretByElem(secretElem) {
   let secret;
   if (secretElem) {
@@ -1116,30 +1367,73 @@ function getSecretByElem(secretElem) {
   return secret;
 }
 exports.getSecretByElem = getSecretByElem;
-const jwtKeyCache = Object.create(null);
+//separate caches per material type, so a string and a Buffer can never share a cache entry
+const jwtHsKeysByString = new Map();
+const jwtHsKeysByBuffer = new Map();
+/**
+ * Tells whether a value can be used as HS256/HS384/HS512 key material.
+ * The single source of truth for every sign and verify path, so a caller never has to infer it from a cache lookup.
+ * @param {*} secret - candidate JWT symmetric secret
+ * @returns {boolean} true for a non-empty string or Buffer
+ */
+function isJwtHsKeyMaterial(secret) {
+  //modern Node builds a usable KeyObject from zero bytes, so empty material is refused before it can sign or verify
+  if (typeof secret === 'string') {
+    return 0 !== secret.length;
+  }
+  return Buffer.isBuffer(secret) && 0 !== secret.length;
+}
+exports.isJwtHsKeyMaterial = isJwtHsKeyMaterial;
 /**
  * Gets or creates a cached symmetric key for JWT verification (HS256/HS384/HS512).
  * Caches crypto.KeyObject to avoid expensive key creation on every request.
- * Uses the same validation approach as jsonwebtoken library.
  * @param {string|Buffer} secret - JWT symmetric secret
  * @returns {crypto.KeyObject|undefined} Cached secret key object, or undefined when secret is missing/invalid
  */
 function getJwtHsKey(secret) {
-  let res = jwtKeyCache[secret];
-  if (!res && secret != null) {
+  //material is validated before the lookup, so an absent secret can never pick up another tenant's key
+  if (!isJwtHsKeyMaterial(secret)) {
+    return undefined;
+  }
+  const isBuffer = Buffer.isBuffer(secret);
+  const cache = isBuffer ? jwtHsKeysByBuffer : jwtHsKeysByString;
+  //base64 keeps bytes distinct, unlike the utf8 coercion that maps every invalid byte to the same replacement character
+  const cacheKey = isBuffer ? secret.toString('base64') : secret;
+  let res = cache.get(cacheKey);
+  if (!res) {
     try {
-      res = jwtKeyCache[secret] = crypto.createSecretKey(typeof secret === 'string' ? Buffer.from(secret, 'utf8') : secret);
+      res = crypto.createSecretKey(isBuffer ? secret : Buffer.from(secret, 'utf8'));
     } catch {
       return undefined;
     }
+    cache.set(cacheKey, res);
   }
   return res;
 }
 exports.getJwtHsKey = getJwtHsKey;
 
-function fillJwtForRequest(ctx, payload, secret, opt_inBody) {
+// derive a per-purpose secret so a token minted for one flow cannot verify as a token of another
+function deriveSecret(secret, purpose) {
+  if (!purpose || null == secret || 0 === secret.length) {
+    return undefined;
+  }
+  const base = typeof secret === 'string' ? Buffer.from(secret, 'utf8') : secret;
+  return crypto.createHmac('sha256', base).update(purpose).digest('hex');
+}
+exports.deriveSecret = deriveSecret;
+
+const OUTBOUND_OPERATIONS = new Set(constants.JWT_OUTBOUND_OPERATIONS);
+function fillJwtForRequest(ctx, operation, payload, secret, opt_inBody) {
   const tenTokenOutboxAlgorithm = ctx.getCfg('services.CoAuthoring.token.outbox.algorithm', cfgTokenOutboxAlgorithm);
   const tenTokenOutboxExpires = ctx.getCfg('services.CoAuthoring.token.outbox.expires', cfgTokenOutboxExpires);
+  //an outgoing token without its operation could be replayed as any other token signed with the same secret
+  if (!OUTBOUND_OPERATIONS.has(operation)) {
+    throw new Error('fillJwtForRequest: unknown outbound operation');
+  }
+  //a business field of that name would either be overwritten by the claim or pose as one inside the payload wrapper
+  if (Object.prototype.hasOwnProperty.call(payload, constants.JWT_CLAIM_OPERATION)) {
+    throw new Error('fillJwtForRequest: payload carries its own operation');
+  }
   //todo refuse prototypes in payload(they are simple getter/setter).
   //JSON.parse/stringify is more universal but Object.assign is enough for our inputs
   payload = Object.assign(Object.create(null), payload);
@@ -1149,8 +1443,13 @@ function fillJwtForRequest(ctx, payload, secret, opt_inBody) {
   } else {
     data = {payload};
   }
+  data[constants.JWT_CLAIM_OPERATION] = operation;
 
   const options = {algorithm: tenTokenOutboxAlgorithm, expiresIn: tenTokenOutboxExpires};
+  //signing without usable key material is a configuration failure, never something to paper over with a fallback key
+  if (!isJwtHsKeyMaterial(secret)) {
+    throw new Error('fillJwtForRequest: missing or invalid jwt secret');
+  }
   return jwt.sign(data, getJwtHsKey(secret), options);
 }
 exports.fillJwtForRequest = fillJwtForRequest;
