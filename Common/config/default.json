@@ -297,7 +297,6 @@
     "baseDomain": "",
     "filenameConfig": "config.json",
     "filenameSecret": "secret.key",
-    "filenameLicense": "license.lic",
     "defaultTenant": "localhost",
     "cache": {
       "stdTTL": 300,
