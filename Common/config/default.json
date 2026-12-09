@@ -358,7 +358,6 @@
       },
       "requestDefaults": {
         "headers": {
-          "User-Agent": "Node.js/6.13",
           "Connection": "Keep-Alive"
         },
         "rejectUnauthorized": true
