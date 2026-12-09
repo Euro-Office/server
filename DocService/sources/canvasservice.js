@@ -3000,8 +3000,8 @@ exports.downloadFile = function (req, res) {
       let isInJwtToken = false;
       // marks the download as a wopi source, whose destination and redirect hops the wopi egress boundary judges
       let isWopiSource = false;
-      let wopiKind;
-      let wopiAccessToken;
+      // kind and credential of the wopi source, re-applied per redirect hop
+      let wopiResource;
       let errorDescription;
       let headers, fromTemplate, requestedTemplateExt;
       // download accepts WOPI/changesUrl/document shapes, so it is a choke point only (not marker-guarded); see checkJwtPurpose
@@ -3020,7 +3020,7 @@ exports.downloadFile = function (req, res) {
             fromTemplate = newFileTemplateUtils.getNewFileTemplateExt(requestedTemplateExt);
           } else {
             // a wopi source is attacker-supplied, so "we signed it" is not proof of trust; the boundary judges the destination and every hop
-            ({url, headers, kind: wopiKind, access_token: wopiAccessToken} = yield wopiUtils.getWopiFileUrl(ctx, decoded.fileInfo, decoded.userAuth));
+            ({url, headers, ...wopiResource} = yield wopiUtils.getWopiFileUrl(ctx, decoded.fileInfo, decoded.userAuth));
             isWopiSource = true;
           }
         } else if (decoded.changesUrl) {
@@ -3093,7 +3093,7 @@ exports.downloadFile = function (req, res) {
           returnStream: true
         };
         const downloadResult = yield isWopiSource
-          ? wopiEgress.download(ctx, url, {...downloadOptions, headers, kind: wopiKind, access_token: wopiAccessToken})
+          ? wopiEgress.download(ctx, url, {...downloadOptions, headers, ...wopiResource})
           : utils.downloadUrlPromise(ctx, url, {...downloadOptions, headers, beforeRedirect});
         const response = downloadResult.response;
         stream = downloadResult.stream;
@@ -3217,11 +3217,11 @@ async function processWopiSaveAs(ctx, cmd) {
     const storageFilePath = `${cmd.getDocId()}${cmd.getSaveKey()}/${cmd.getOutputPath()}`;
     const metadata = await storage.headObject(ctx, storageFilePath);
     const streamFactory = () => storage.createReadStream(ctx, storageFilePath);
-    const {wopiSrc, access_token} = info.wopiParams.userAuth;
+    const userAuth = info.wopiParams.userAuth;
     res = await wopiClient.putRelativeFile(
       ctx,
-      wopiSrc,
-      access_token,
+      userAuth.wopiSrc,
+      userAuth,
       null,
       streamFactory,
       metadata.ContentLength,

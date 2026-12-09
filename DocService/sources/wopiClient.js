@@ -216,7 +216,7 @@ function discovery(req, res) {
       templateEnd += `&lt;fs=FULLSCREEN&amp;&gt;&lt;hid=HOST_SESSION_ID&amp;&gt;&lt;rec=RECORDING&amp;&gt;`;
       templateEnd += `&lt;sc=SESSION_CONTEXT&amp;&gt;&lt;thm=THEME_ID&amp;&gt;&lt;ui=UI_LLCC&amp;&gt;`;
       templateEnd += `&lt;wopisrc=WOPI_SOURCE&amp;&gt;&amp;`;
-      const xmlZone = xml.ele('wopi-discovery').ele('net-zone', {name: tenWopiWopiZone});
+      const xmlZone = xml.ele('wopi-discovery', {accessHeader: 'true'}).ele('net-zone', {name: tenWopiWopiZone});
       //start section for MS WOPI connectors
       for (let i = 0; i < names.length; ++i) {
         const name = names[i];
@@ -596,11 +596,11 @@ async function getNewFileTemplateMeta(ctx, lang, ui, fileType) {
   }
   return {filePath, size: templateFilesSizeCache[filePath].size, templateFileType};
 }
-async function checkAndReplaceEmptyFile(ctx, fileInfo, wopiSrc, access_token, access_token_ttl, lang, ui, fileType) {
+async function checkAndReplaceEmptyFile(ctx, fileInfo, wopiSrc, auth, access_token_ttl, lang, ui, fileType) {
   // TODO: throw error if format not supported?
   if (fileInfo.Size === 0 && fileType.length !== 0) {
     //Create new files using Office for the web
-    const wopiParams = getWopiParams(undefined, fileInfo, wopiSrc, access_token, access_token_ttl);
+    const wopiParams = getWopiParams(undefined, fileInfo, wopiSrc, auth, access_token_ttl);
 
     const {filePath, size, templateFileType} = await getNewFileTemplateMeta(ctx, lang, ui, fileType);
     const templateFileStream = createReadStream(filePath);
@@ -750,6 +750,7 @@ function getEditorHtml(req, res) {
       const lang = req.query['lang'];
       const ui = req.query['ui'];
       const access_token = req.body['access_token'] || '';
+      const access_header = req.body['access_header'] || '';
       const access_token_ttl = parseInt(req.body['access_token_ttl']) || 0;
       const docs_api_config = req.body['docs_api_config'];
       if (docs_api_config) {
@@ -761,13 +762,14 @@ function getEditorHtml(req, res) {
         // kept for the lifetime of the session, so a redirect can never move the document identity
         wopiSrcOriginal: wopiSrc,
         access_token,
+        access_header,
         access_token_ttl,
         userSessionId: usid,
         mode,
         forcedViewMode: false
       });
 
-      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, access_token, sc, true);
+      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, userAuth, sc, true);
       params.fileInfo = fileInfo;
       if (!fileInfo || fileInfo.error) {
         if (fileInfo?.error) params.statusCode = fileInfo.statusCode;
@@ -781,7 +783,7 @@ function getEditorHtml(req, res) {
       }
       const fileType = getFileTypeByInfo(fileInfo);
       if (!shutdownFlag) {
-        yield checkAndReplaceEmptyFile(ctx, fileInfo, wopiSrc, access_token, access_token_ttl, lang, ui, fileType);
+        yield checkAndReplaceEmptyFile(ctx, fileInfo, wopiSrc, userAuth, access_token_ttl, lang, ui, fileType);
       }
 
       const canEdit = fileInfo.UserCanOnlyComment || fileInfo.UserCanWrite || fileInfo.UserCanReview;
@@ -842,15 +844,17 @@ function getConverterHtml(req, res) {
       ctx.logger.info('convert-and-edit start');
 
       const access_token = req.body['access_token'] || '';
+      const access_header = req.body['access_header'] || '';
+      const auth = {access_token, access_header};
       const access_token_ttl = parseInt(req.body['access_token_ttl']) || 0;
       const ext = req.params.ext;
       const targetext = req.params.targetext;
 
-      if (!(wopiSrc && access_token && access_token_ttl && ext && targetext)) {
+      if (!(wopiSrc && wopiUtils.hasCredential(auth) && access_token_ttl && ext && targetext)) {
         ctx.logger.debug(
           'convert-and-edit invalid params: WOPISrc=%s; hasAccessToken=%s; access_token_ttl=%s; ext=%s; targetext=%s',
           wopiSrc,
-          !!access_token,
+          wopiUtils.hasCredential(auth),
           access_token_ttl,
           ext,
           targetext
@@ -858,19 +862,23 @@ function getConverterHtml(req, res) {
         return;
       }
 
-      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, access_token, undefined, true);
+      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, auth, undefined, true);
       if (!fileInfo || fileInfo.error) {
         return;
       }
       if (redirectedWopiSrc) wopiSrc = redirectedWopiSrc;
 
-      const wopiParams = getWopiParams(undefined, fileInfo, wopiSrc, access_token, access_token_ttl);
+      const wopiParams = getWopiParams(undefined, fileInfo, wopiSrc, auth, access_token_ttl);
 
       const docId = yield converterService.convertAndEdit(ctx, wopiParams, ext, targetext);
       if (docId) {
         const baseUrl = tenWopiHost || utils.getBaseUrlByRequest(ctx, req);
         params.statusHandler = `${baseUrl}/hosting/wopi/convert-and-edit-handler`;
-        params.statusHandler += `?${constants.SHARD_KEY_WOPI_NAME}=${encodeURIComponent(wopiSrc)}&access_token=${encodeURIComponent(access_token)}`;
+        params.statusHandler += `?${constants.SHARD_KEY_WOPI_NAME}=${encodeURIComponent(wopiSrc)}`;
+        // the browser polls this DocService url and hands the credential back for PutRelativeFile
+        params.statusHandler += access_token
+          ? `&access_token=${encodeURIComponent(access_token)}`
+          : `&access_header=${encodeURIComponent(access_header)}`;
         params.statusHandler += `&targetext=${encodeURIComponent(targetext)}&docId=${encodeURIComponent(docId)}`;
         const token = yield signConvertStatusToken(ctx, docId, wopiSrc);
 
@@ -902,14 +910,13 @@ function putFile(ctx, wopiParams, data, dataStream, dataSize, userLastChangeId, 
       }
       const fileInfo = wopiParams.commonInfo.fileInfo;
       const userAuth = wopiParams.userAuth;
-      const uri = `${userAuth.wopiSrc}/contents?access_token=${encodeURIComponent(userAuth.access_token)}`;
       //collabora nexcloud connector sets only UserCanWrite=true
       const canEdit = fileInfo.UserCanOnlyComment || fileInfo.UserCanWrite || fileInfo.UserCanReview;
       if (fileInfo && (fileInfo.SupportsUpdate || canEdit)) {
         const commonInfo = wopiParams.commonInfo;
         //todo add all the users who contributed changes to the document in this PutFile request to X-WOPI-Editors
         const headers = {'X-WOPI-Override': 'PUT', 'X-WOPI-Lock': commonInfo.lockId, 'X-WOPI-Editors': userLastChangeId};
-        yield wopiUtils.fillStandardHeaders(ctx, headers, uri, userAuth.access_token);
+        const uri = yield wopiUtils.prepareWopiRequest(ctx, `${userAuth.wopiSrc}/contents`, userAuth, headers);
         headers['X-LOOL-WOPI-IsModifiedByUser'] = isModifiedByUser;
         headers['X-LOOL-WOPI-IsAutosave'] = isAutosave;
         headers['X-LOOL-WOPI-IsExitSave'] = isExitSave;
@@ -945,19 +952,18 @@ function putFile(ctx, wopiParams, data, dataStream, dataSize, userLastChangeId, 
     return postRes;
   });
 }
-function putRelativeFile(ctx, wopiSrc, access_token, data, dataStream, dataSize, suggestedExt, suggestedTarget, isFileConversion) {
+function putRelativeFile(ctx, wopiSrc, auth, data, dataStream, dataSize, suggestedExt, suggestedTarget, isFileConversion) {
   return co(function* () {
     let res = undefined;
     try {
       ctx.logger.info('wopi putRelativeFile start');
       const tenCallbackRequestTimeout = ctx.getCfg('services.CoAuthoring.server.callbackRequestTimeout', cfgCallbackRequestTimeout);
 
-      const uri = `${wopiSrc}?access_token=${encodeURIComponent(access_token)}`;
       const headers = {'X-WOPI-Override': 'PUT_RELATIVE', 'X-WOPI-SuggestedTarget': utf7.encode(suggestedTarget || suggestedExt)};
       if (isFileConversion) {
         headers['X-WOPI-FileConversion'] = isFileConversion;
       }
-      yield wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
+      const uri = yield wopiUtils.prepareWopiRequest(ctx, wopiSrc, auth, headers);
       headers['Content-Type'] = mime.getType(suggestedExt);
 
       ctx.logger.debug('wopi putRelativeFile request uri=%s headers=%j', uri, headers);
@@ -1002,14 +1008,13 @@ async function renameFile(ctx, wopiParams, name) {
     }
     const fileInfo = wopiParams.commonInfo.fileInfo;
     const userAuth = wopiParams.userAuth;
-    const uri = `${userAuth.wopiSrc}?access_token=${encodeURIComponent(userAuth.access_token)}`;
     if (fileInfo && fileInfo.SupportsRename) {
       const fileNameMaxLength = fileInfo.FileNameMaxLength || 255;
       name = name.substring(0, fileNameMaxLength);
       const commonInfo = wopiParams.commonInfo;
 
       const headers = {'X-WOPI-Override': 'RENAME_FILE', 'X-WOPI-Lock': commonInfo.lockId, 'X-WOPI-RequestedName': utf7.encode(name)};
-      await wopiUtils.fillStandardHeaders(ctx, headers, uri, userAuth.access_token);
+      const uri = await wopiUtils.prepareWopiRequest(ctx, userAuth.wopiSrc, userAuth, headers);
 
       ctx.logger.debug('wopi RenameFile request uri=%s headers=%j', uri, headers);
       const postRes = await wopiEgress.post(ctx, uri, {timeout: tenCallbackRequestTimeout, headers});
@@ -1043,7 +1048,7 @@ async function refreshFile(ctx, wopiParams, baseUrl) {
     const tenTokenOutboxAlgorithm = ctx.getCfg('services.CoAuthoring.token.outbox.algorithm', cfgTokenOutboxAlgorithm);
     const tenTokenOutboxExpires = ctx.getCfg('services.CoAuthoring.token.outbox.expires', cfgTokenOutboxExpires);
 
-    const {fileInfo, redirectedWopiSrc} = await checkFileInfo(ctx, userAuth.wopiSrc, userAuth.access_token);
+    const {fileInfo, redirectedWopiSrc} = await checkFileInfo(ctx, userAuth.wopiSrc, userAuth);
     if (!fileInfo || fileInfo.error) {
       return;
     }
@@ -1069,24 +1074,31 @@ async function refreshFile(ctx, wopiParams, baseUrl) {
  * @see https://learn.microsoft.com/en-us/microsoft-365/cloud-storage-partner-program/rest/files/checkfileinfo
  * @param {operationContext.Context} ctx - The operation context
  * @param {string} wopiSrc - The WOPI source URL
- * @param {string} access_token - Access token
+ * @param {Object} auth - Object with access_token and access_header, like userAuth
  * @param {string} opt_sc - Optional session context
  * @param {boolean} opt_mayPin - The request opens a document, so the WOPI host may be pinned (see wopiEgress.pinHost)
  * @returns {Promise<Object>} File info object or error object
  *   - Success: File info object with properties
  *   - Error: {error: true, statusCode: 401|404|500}
  */
-async function checkFileInfo(ctx, wopiSrc, access_token, opt_sc, opt_mayPin) {
+async function checkFileInfo(ctx, wopiSrc, auth, opt_sc, opt_mayPin) {
   try {
     ctx.logger.info('wopi checkFileInfo start');
     const tenDownloadTimeout = ctx.getCfg('FileConverter.converter.downloadTimeout', cfgDownloadTimeout);
-    const uri = `${wopiSrc}?access_token=${encodeURIComponent(access_token)}`;
     const headers = opt_sc ? {'X-WOPI-SessionContext': opt_sc} : {};
-    await wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
+    const uri = await wopiUtils.prepareWopiRequest(ctx, wopiSrc, auth, headers);
     ctx.logger.debug('wopi GET request uri=%s headers=%j', uri, headers);
     // only a launch that carries an access token may pin, and only once its host answered CheckFileInfo
-    const mayPin = !!opt_mayPin && !!access_token;
-    const getRes = await wopiEgress.download(ctx, uri, {timeout: tenDownloadTimeout, headers, kind: 'checkFileInfo', access_token, mayPin});
+    const {access_token, access_header} = auth;
+    const mayPin = !!opt_mayPin && wopiUtils.hasCredential(auth);
+    const getRes = await wopiEgress.download(ctx, uri, {
+      timeout: tenDownloadTimeout,
+      headers,
+      kind: 'checkFileInfo',
+      access_token,
+      access_header,
+      mayPin
+    });
     let redirectedWopiSrc;
     if (getRes.wopiFinalUri !== uri) {
       const rUrl = new URL(getRes.wopiFinalUri);
@@ -1119,11 +1131,8 @@ async function lock(ctx, command, lockId, fileInfo, userAuth) {
         res.error = true;
         return res;
       }
-      const wopiSrc = userAuth.wopiSrc;
-      const access_token = userAuth.access_token;
-      const uri = `${wopiSrc}?access_token=${encodeURIComponent(access_token)}`;
       const headers = {'X-WOPI-Override': command, 'X-WOPI-Lock': lockId};
-      await wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
+      const uri = await wopiUtils.prepareWopiRequest(ctx, userAuth.wopiSrc, userAuth, headers);
       ctx.logger.debug('wopi %s request uri=%s headers=%j', command, uri, headers);
       const postRes = await wopiEgress.post(ctx, uri, {timeout: tenCallbackRequestTimeout, headers});
       ctx.logger.debug('wopi %s response headers=%j', command, postRes.response.headers);
@@ -1151,12 +1160,9 @@ async function unlock(ctx, wopiParams) {
     }
     const fileInfo = wopiParams.commonInfo.fileInfo;
     if (fileInfo && fileInfo.SupportsLocks) {
-      const wopiSrc = wopiParams.userAuth.wopiSrc;
       const lockId = wopiParams.commonInfo.lockId;
-      const access_token = wopiParams.userAuth.access_token;
-      const uri = `${wopiSrc}?access_token=${encodeURIComponent(access_token)}`;
       const headers = {'X-WOPI-Override': 'UNLOCK', 'X-WOPI-Lock': lockId};
-      await wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
+      const uri = await wopiUtils.prepareWopiRequest(ctx, wopiParams.userAuth.wopiSrc, wopiParams.userAuth, headers);
       ctx.logger.debug('wopi Unlock request uri=%s headers=%j', uri, headers);
       const postRes = await wopiEgress.post(ctx, uri, {timeout: tenCallbackRequestTimeout, headers});
       ctx.logger.debug('wopi Unlock response headers=%j', postRes.response.headers);
@@ -1185,11 +1191,12 @@ function numberToBase64(val) {
   return buffer.toString('base64');
 }
 
-function getWopiParams(lockId, fileInfo, wopiSrc, access_token, access_token_ttl) {
+function getWopiParams(lockId, fileInfo, wopiSrc, auth, access_token_ttl) {
   const commonInfo = {lockId, fileInfo};
   const userAuth = {
     wopiSrc,
-    access_token,
+    access_token: auth.access_token,
+    access_header: auth.access_header,
     access_token_ttl,
     userSessionId: null,
     mode: null
