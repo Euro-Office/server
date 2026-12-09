@@ -175,6 +175,7 @@ jobs:
 
       - name: Upload server logs
         if: always()
+        continue-on-error: ${{ github.event.repository.private }}
         uses: actions/upload-artifact@v4
         with:
           name: server-logs-${{ github.sha }}
