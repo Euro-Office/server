@@ -53,6 +53,8 @@ const cfgWopiPrivateKeyOld = config.get('wopi.privateKeyOld');
 const cfgWopiSendAuthorizationHeader = config.get('wopi.sendAuthorizationHeader');
 
 const cryptoSign = util.promisify(crypto.sign);
+const ACCESS_HEADER_NAME = /^x-[a-z0-9-]+$/i;
+const WOPI_HEADER_NAME = /^x-(?:wopi|lool|cool)-/i;
 
 /**
  * Generates a proof buffer for WOPI requests
@@ -105,7 +107,7 @@ async function generateProofSign(url, accessToken, timeStamp, privateKey) {
  * @param {string} url - The URL for the request
  * @param {string} access_token - The access token
  */
-async function fillStandardHeaders(ctx, headers, url, access_token) {
+async function fillStandardHeaders(ctx, headers, url, access_token, withAuthorization = true) {
   const timeStamp = utils.getDateTimeTicks(new Date());
   const tenWopiPrivateKey = ctx.getCfg('wopi.privateKey', cfgWopiPrivateKey);
   const tenWopiPrivateKeyOld = ctx.getCfg('wopi.privateKeyOld', cfgWopiPrivateKeyOld);
@@ -118,9 +120,99 @@ async function fillStandardHeaders(ctx, headers, url, access_token) {
   headers['X-WOPI-CorrelationId'] = crypto.randomUUID();
   headers['X-WOPI-SessionId'] = ctx.userSessionId;
   //Authorization header is optional, see https://learn.microsoft.com/en-us/microsoft-365/cloud-storage-partner-program/rest/common-headers#request-headers
-  if (ctx.getCfg('wopi.sendAuthorizationHeader', cfgWopiSendAuthorizationHeader)) {
+  if (withAuthorization && ctx.getCfg('wopi.sendAuthorizationHeader', cfgWopiSendAuthorizationHeader)) {
     headers['Authorization'] = `Bearer ${access_token}`;
   }
+}
+
+/**
+ * Parses the header lines a host posts as access_header (Collabora convention) to send instead of access_token in urls.
+ * A posted access_token wins, so the result is empty then.
+ * Only custom X- names are taken, never the WOPI ones, so a host cannot replace what DocService sends itself.
+ *
+ * @param {Object} auth - Object with access_token and access_header, like userAuth
+ * @param {Object} [opt_ctx] - The operation context, to warn about dropped header names
+ * @returns {Object} header name to value
+ */
+function getAccessHeaders(auth, opt_ctx) {
+  const res = {};
+  if (auth?.access_token || !auth?.access_header) {
+    return res;
+  }
+  const seen = new Set();
+  for (const line of auth.access_header.split(/[\r\n]+/)) {
+    const pos = line.indexOf(':');
+    if (pos < 0) {
+      continue;
+    }
+    const name = line.substring(0, pos).trim();
+    if (ACCESS_HEADER_NAME.test(name) && !WOPI_HEADER_NAME.test(name) && !seen.has(name.toLowerCase())) {
+      seen.add(name.toLowerCase());
+      res[name] = line.substring(pos + 1).trim();
+    } else {
+      opt_ctx?.logger.warn('access_header: dropped header %s', name);
+    }
+  }
+  return res;
+}
+
+/**
+ * @param {Object} auth - Object with access_token and access_header, like userAuth
+ * @returns {boolean} whether the request carries a credential, as token or as header
+ */
+function hasCredential(auth) {
+  return !!auth?.access_token || Object.keys(getAccessHeaders(auth)).length > 0;
+}
+
+/**
+ * Adds the access token to a WOPI url, unless the host asked for it to travel as headers
+ *
+ * @param {string} url - The WOPI url without access token
+ * @param {Object} auth - Object with access_token and access_header, like userAuth
+ * @returns {string} the url to request
+ */
+function getWopiUri(url, auth) {
+  return Object.keys(getAccessHeaders(auth)).length > 0 ? url : `${url}?access_token=${encodeURIComponent(auth.access_token)}`;
+}
+
+/**
+ * Fills the standard and credential headers of a WOPI request to an url that is final already
+ *
+ * @param {Object} ctx - The operation context
+ * @param {Object} headers - The headers object to fill
+ * @param {string} uri - The url as requested
+ * @param {Object} auth - Object with access_token and access_header, like userAuth
+ */
+async function fillAuthHeaders(ctx, headers, uri, auth) {
+  const accessHeaders = getAccessHeaders(auth, ctx);
+  const names = Object.keys(accessHeaders);
+  if (0 === names.length) {
+    await module.exports.fillStandardHeaders(ctx, headers, uri, auth.access_token);
+    return;
+  }
+  const present = new Set(Object.keys(headers).map(name => name.toLowerCase()));
+  for (const name of names) {
+    if (!present.has(name.toLowerCase())) {
+      headers[name] = accessHeaders[name];
+    }
+  }
+  // the host checks proofs against the first header value; no Bearer header, hosts throttle bearer tokens they do not know
+  await module.exports.fillStandardHeaders(ctx, headers, uri, accessHeaders[names[0]], false);
+}
+
+/**
+ * Builds a WOPI request: the url with or without access token, and its standard and credential headers
+ *
+ * @param {Object} ctx - The operation context
+ * @param {string} url - The WOPI url without access token
+ * @param {Object} auth - Object with access_token and access_header, like userAuth
+ * @param {Object} headers - The headers object to fill
+ * @returns {Promise<string>} the url to request
+ */
+async function prepareWopiRequest(ctx, url, auth, headers) {
+  const uri = getWopiUri(url, auth);
+  await fillAuthHeaders(ctx, headers, uri, auth);
+  return uri;
 }
 
 /**
@@ -137,6 +229,7 @@ async function getWopiFileUrl(ctx, fileInfo, userAuth) {
   // the three sources carry credentials differently across a redirect, so the caller is told which one this is
   let kind;
   let access_token;
+  let access_header;
   const headers = {'X-WOPI-MaxExpectedSize': tenMaxDownloadBytes};
   if (fileInfo?.FileUrl) {
     //Requests to the FileUrl can not be signed using proof keys. The FileUrl is used exactly as provided by the host, so it does not necessarily include the access token, which is required to construct the expected proof.
@@ -146,13 +239,12 @@ async function getWopiFileUrl(ctx, fileInfo, userAuth) {
     url = fileInfo.TemplateSource;
     kind = 'templateSource';
   } else if (userAuth) {
-    url = `${userAuth.wopiSrc}/contents?access_token=${encodeURIComponent(userAuth.access_token)}`;
-    await fillStandardHeaders(ctx, headers, url, userAuth.access_token);
+    url = await prepareWopiRequest(ctx, `${userAuth.wopiSrc}/contents`, userAuth, headers);
     kind = 'contents';
-    access_token = userAuth.access_token;
+    ({access_token, access_header} = userAuth);
   }
   ctx.logger.debug('getWopiFileUrl url=%s; headers=%j', url, headers);
-  return {url, headers, kind, access_token};
+  return {url, headers, kind, access_token, access_header};
 }
 
 // the headers a signed request carries are bound to its url, so a hop has to drop them before it can re-sign
@@ -190,6 +282,11 @@ module.exports = {
   getWopiFileUrl,
   withoutUrlBoundHeaders,
   fillStandardHeaders,
+  getAccessHeaders,
+  hasCredential,
+  getWopiUri,
+  fillAuthHeaders,
+  prepareWopiRequest,
   blockWopiRedirect,
   isHttpScheme
 };

@@ -40,7 +40,7 @@ function makeCtx(cfg = {}) {
 
 // a launch: CheckFileInfo with the access token the WOPI host handed out
 function launch(ctx, host, accessToken = 'tok') {
-  return wopiClient._checkFileInfoForTesting(ctx, `${host}/wopi/files/1`, accessToken, undefined, true);
+  return wopiClient._checkFileInfoForTesting(ctx, `${host}/wopi/files/1`, {access_token: accessToken}, undefined, true);
 }
 
 beforeEach(() => {
@@ -96,6 +96,16 @@ describe('WOPI host pinning without an ipfilter rule', () => {
     expect(await store.getWopiPinnedHost(ctx)).toBeNull();
   });
 
+  test('a launch with access_header pins and sends the token as header only', async () => {
+    const ctx = makeCtx();
+    const auth = {access_token: '', access_header: 'X-Office-Access-Token: tok'};
+    const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctx, `${HOST_A}/wopi/files/1`, auth, undefined, true);
+    expect(fileInfo.error).toBeUndefined();
+    expect(download.mock.calls[0][1]).toBe(`${HOST_A}/wopi/files/1`);
+    expect(download.mock.calls[0][2].headers).toHaveProperty('X-Office-Access-Token', 'tok');
+    expect(await store.getWopiPinnedHost(ctx)).toBe(HOST_A);
+  });
+
   test('a host that refuses the access token never pins', async () => {
     const ctx = makeCtx();
     download.mockRejectedValueOnce(Object.assign(new Error('401'), {statusCode: 401}));
@@ -105,7 +115,7 @@ describe('WOPI host pinning without an ipfilter rule', () => {
 
   test('a request that is not a launch never pins', async () => {
     const ctx = makeCtx();
-    expect((await wopiClient._checkFileInfoForTesting(ctx, `${HOST_A}/wopi/files/1`, 'tok')).fileInfo.error).toBe(true);
+    expect((await wopiClient._checkFileInfoForTesting(ctx, `${HOST_A}/wopi/files/1`, {access_token: 'tok'})).fileInfo.error).toBe(true);
     expect(await store.getWopiPinnedHost(ctx)).toBeNull();
   });
 
