@@ -639,8 +639,6 @@ function createDocId(ctx, wopiSrc, mode, fileInfo) {
   const isView = 'view' === mode;
   const parts = [WOPI_DOC_ID_HASH_DOMAIN, isView ? 'view' : 'edit', resource];
   if (isView) {
-    //todo rename operation requires lock
-    fileInfo.SupportsRename = false;
     // the old key interpolated the value into a string, so a numeric version keeps naming the same document
     const version = fileInfo.LastModifiedTime || fileInfo.Version;
     if (undefined === version || null === version || '' === version) {
@@ -684,6 +682,10 @@ async function prepareDocumentForEditing(ctx, fileInfo, userAuth, fileType, base
     // a redirect only moves where the file is fetched from, it never renames the document it identifies
     const docId = createDocId(ctx, getDocIdIdentity(userAuth), userAuth.mode, fileInfo);
     params.key = docId;
+    if ('view' === userAuth.mode) {
+      //todo rename operation requires lock
+      fileInfo.SupportsRename = false;
+    }
 
     // Check and invalidate cache
     const checkRes = await checkAndInvalidateCache(ctx, docId, fileInfo);
@@ -785,7 +787,7 @@ function getEditorHtml(req, res) {
       }
 
       const canEdit = fileInfo.UserCanOnlyComment || fileInfo.UserCanWrite || fileInfo.UserCanReview;
-      if (!canEdit) {
+      if (!canEdit && userAuth.mode !== 'view') {
         ctx.logger.warn('wopiEditor: edit mode is not allowed, fallback to view mode');
         userAuth.mode = 'view';
         userAuth.forcedViewMode = true;
