@@ -152,16 +152,25 @@ function mintOpenToken(payload) {
   });
 }
 
-function mintSessionToken() {
-  const conn = {docId: 'doc1', mode: 'view', user: {idOriginal: 'u1', username: 'User', indexUser: 1, view: true}, sessionTimeConnect: 1};
+function mintSessionToken(signed = {}) {
+  const conn = {docId: 'doc1', mode: 'view', user: {idOriginal: 'u1', username: 'User', indexUser: 1, view: true}, sessionTimeConnect: 1, ...signed};
   return docsCoServer.fillJwtByConnection(new operationContext.Context(), conn);
+}
+
+// Sends an auth message on a new connection and returns the connection; an open one goes on after the task row.
+async function sendAuthOn(tokens, openCmd, open = false) {
+  const conn = makeConnection();
+  if (open) {
+    conn.conn = {readyState: 1};
+  }
+  await mockSocketHandlers.connection(conn);
+  await conn.handlers.message({type: 'auth', token: 'x', user: {id: 'u1', username: 'User'}, openCmd, ...tokens});
+  return conn;
 }
 
 // Sends an auth message and returns the open command it built.
 async function sendAuth(tokens, openCmd) {
-  const conn = makeConnection();
-  await mockSocketHandlers.connection(conn);
-  await conn.handlers.message({type: 'auth', token: 'x', user: {id: 'u1', username: 'User'}, openCmd, ...tokens});
+  await sendAuthOn(tokens, openCmd);
   expect(openCommands).toHaveLength(1);
   return openCommands[0];
 }
@@ -181,7 +190,7 @@ describe('open command url', () => {
     expect(cmd.getWithAuthorization()).toBe(true);
   });
 
-  test('a session token on reconnect: the url from the client is not an authorized request', async () => {
+  test('a session token without a document url (issued before it carried one): the url from the client is not an authorized request', async () => {
     const token = await mintSessionToken();
     const cmd = await sendAuth({jwtSession: token}, {c: 'open', id: 'doc1', url: OTHER_URL, format: 'txt'});
     expect(cmd.getUrl()).toBe(OTHER_URL);
@@ -194,5 +203,36 @@ describe('open command url', () => {
     const cmd = await sendAuth({jwtOpen: token}, {c: 'open', id: 'doc1', url: OTHER_URL, format: 'txt'});
     expect(cmd.getUrl()).toBe(OTHER_URL);
     expect(cmd.getWithAuthorization()).toBeFalsy();
+  });
+
+  test('a session token with the signed url: that url and type are opened as an authorized request, not the client url', async () => {
+    const token = await mintSessionToken({signedUrl: DOCUMENT_URL, signedFileType: 'docx'});
+    const cmd = await sendAuth({jwtSession: token}, {c: 'open', id: 'doc1', url: OTHER_URL, format: 'txt'});
+    expect(cmd.getUrl()).toBe(DOCUMENT_URL);
+    expect(cmd.getFormat()).toBe('docx');
+    expect(cmd.getWithAuthorization()).toBe(true);
+  });
+
+  test('open, reconnect, reconnect again: every session token of the connection keeps the signed url and type', async () => {
+    // Let each open go past the task row, so the connection takes its fields.
+    canvasService.commandOpenStartPromise.mockResolvedValue({insertId: 1, isInsert: false});
+    const openToken = await mintOpenToken({document: {key: 'doc1', url: DOCUMENT_URL, fileType: 'docx'}, editorConfig: {mode: 'view'}});
+    const opened = await sendAuthOn({jwtOpen: openToken}, {c: 'open', id: 'doc1', url: DOCUMENT_URL, format: 'docx'}, true);
+    expect(opened.user).toBeDefined();
+    const firstSession = await docsCoServer.fillJwtByConnection(new operationContext.Context(), opened);
+
+    openCommands = [];
+    const reconnected = await sendAuthOn({jwtSession: firstSession}, {c: 'open', id: 'doc1', url: OTHER_URL, format: 'txt'}, true);
+    expect(openCommands).toHaveLength(1);
+    expect(openCommands[0].getUrl()).toBe(DOCUMENT_URL);
+    expect(openCommands[0].getFormat()).toBe('docx');
+    expect(openCommands[0].getWithAuthorization()).toBe(true);
+
+    const secondSession = await docsCoServer.fillJwtByConnection(new operationContext.Context(), reconnected);
+    openCommands = [];
+    const cmd = await sendAuth({jwtSession: secondSession}, {c: 'open', id: 'doc1', url: OTHER_URL, format: 'txt'});
+    expect(cmd.getUrl()).toBe(DOCUMENT_URL);
+    expect(cmd.getFormat()).toBe('docx');
+    expect(cmd.getWithAuthorization()).toBe(true);
   });
 });
