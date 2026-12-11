@@ -1764,6 +1764,7 @@ exports.sendServerRequest = sendServerRequest;
 exports.createSaveTimer = createSaveTimer;
 exports.changeConnectionInfo = changeConnectionInfo;
 exports.signToken = signToken;
+exports.fillJwtByConnection = fillJwtByConnection;
 exports.publish = publish;
 exports.addTask = addTask;
 exports.addDelayed = addDelayed;
@@ -2817,14 +2818,14 @@ exports.install = function (server, app, callbackFunction) {
       delete data.fileName;
       ctx.setUserId(data.user.id);
       const [licenseInfo] = yield tenantManager.getTenantLicense(ctx);
-      let isDecoded = false;
+      // the url a verified token carried; only that url may be opened as an authorized request
+      let signedUrl;
       //check jwt
       const token = data.jwtSession || data.jwtOpen;
       if (tenTokenEnableBrowser || token) {
         const secretType = data.jwtSession ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
         const checkJwtRes = yield checkJwt(ctx, token, secretType);
         if (checkJwtRes.decoded) {
-          isDecoded = true;
           const decoded = checkJwtRes.decoded;
           let fillDataFromJwtRes = false;
           if (wopiClient.isWopiJwtToken(decoded)) {
@@ -2833,10 +2834,13 @@ exports.install = function (server, app, callbackFunction) {
           } else if (decoded.editorConfig && undefined !== decoded.editorConfig.ds_sessionTimeConnect) {
             //reconnection
             fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
+            // a session token carries no document url, so the url the client sends on reconnect stays unsigned
+            signedUrl = decoded.document?.url;
           } else if (decoded.version) {
             //version required, but maybe add new type like jwtSession?
             //version history
             fillDataFromJwtRes = fillVersionHistoryFromJwt(ctx, decoded, data);
+            signedUrl = data.openCmd?.url;
           } else {
             //opening
             const validationErr = validateAuthToken(data, decoded);
@@ -2852,6 +2856,7 @@ exports.install = function (server, app, callbackFunction) {
                 fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
               }
             }
+            signedUrl = decoded.document?.url;
           }
           if (!fillDataFromJwtRes) {
             ctx.logger.warn('fillDataFromJwt return false');
@@ -2885,7 +2890,9 @@ exports.install = function (server, app, callbackFunction) {
       if (data.openCmd) {
         cmd = new commonDefines.InputCommand(data.openCmd);
         cmd.setDocId(docId);
-        if (isDecoded) {
+        // an authorized request skips the private-address filter and carries the outbox token, so it must mean
+        // "this url was signed", not "some token verified"
+        if (signedUrl && signedUrl === cmd.getUrl()) {
           cmd.setWithAuthorization(true);
         }
       }
