@@ -527,6 +527,10 @@ function fillJwtByConnection(ctx, conn) {
     doc.ds_encrypted = conn.encrypted;
     doc.referenceData = conn.referenceData;
     doc.title = conn.fileName;
+    // the url and type a verified token signed at open, so a reconnect that has to download again opens that url
+    // as an authorized request, not one the client names
+    doc.url = conn.signedUrl;
+    doc.fileType = conn.signedFileType;
     const edit = payload.editorConfig;
     //todo
     //edit.callbackUrl = callbackUrl;
@@ -2820,6 +2824,7 @@ exports.install = function (server, app, callbackFunction) {
       const [licenseInfo] = yield tenantManager.getTenantLicense(ctx);
       // the url a verified token carried; only that url may be opened as an authorized request
       let signedUrl;
+      let signedFileType;
       //check jwt
       const token = data.jwtSession || data.jwtOpen;
       if (tenTokenEnableBrowser || token) {
@@ -2834,8 +2839,9 @@ exports.install = function (server, app, callbackFunction) {
           } else if (decoded.editorConfig && undefined !== decoded.editorConfig.ds_sessionTimeConnect) {
             //reconnection
             fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
-            // a session token carries no document url, so the url the client sends on reconnect stays unsigned
+            // a session token carries the url signed at open; one issued without it leaves the client url unsigned
             signedUrl = decoded.document?.url;
+            signedFileType = decoded.document?.fileType;
           } else if (decoded.version) {
             //version required, but maybe add new type like jwtSession?
             //version history
@@ -2857,6 +2863,7 @@ exports.install = function (server, app, callbackFunction) {
               }
             }
             signedUrl = decoded.document?.url;
+            signedFileType = decoded.document?.fileType;
           }
           if (!fillDataFromJwtRes) {
             ctx.logger.warn('fillDataFromJwt return false');
@@ -2980,6 +2987,8 @@ exports.install = function (server, app, callbackFunction) {
       conn.docId = data.docid;
       conn.referenceData = data.referenceData;
       conn.fileName = data.fileName;
+      conn.signedUrl = signedUrl;
+      conn.signedFileType = signedFileType;
       conn.permissions = data.permissions;
       conn.user = {
         id: curUserId,
