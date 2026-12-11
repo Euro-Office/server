@@ -68,6 +68,7 @@ const docsCoServer = require('../../DocService/sources/DocsCoServer');
 const sqlBase = require('../../DocService/sources/databaseConnectors/baseConnector');
 
 const DOCUMENT_URL = 'https://storage.example/files/doc1.docx';
+const PREVIOUS_URL = 'https://storage.example/files/doc1-v1.docx';
 const OTHER_URL = 'http://127.0.0.1:9000/other.txt';
 
 let tenantConfig;
@@ -183,6 +184,22 @@ describe('open command url', () => {
     const token = await mintOpenToken({key: 'doc1-v2', url: DOCUMENT_URL, version: 2});
     const cmd = await sendAuth({jwtOpen: token}, {c: 'open', id: 'doc1-v2', url: OTHER_URL, format: 'docx'});
     expect(cmd.getUrl()).toBe(DOCUMENT_URL);
+    expect(cmd.getWithAuthorization()).toBe(true);
+  });
+
+  test('a version history token for the previous version: its previous url is opened as an authorized request', async () => {
+    const token = await mintOpenToken({
+      key: 'doc1-v2',
+      url: DOCUMENT_URL,
+      version: 2,
+      changesUrl: 'https://storage.example/files/doc1-v2-changes.zip',
+      previous: {key: 'doc1-v1', url: PREVIOUS_URL}
+    });
+    const cmd = await sendAuth(
+      {jwtOpen: token},
+      {c: 'open', id: 'doc1-v1', serverVersion: commonDefines.buildVersion, url: OTHER_URL, format: 'docx'}
+    );
+    expect(cmd.getUrl()).toBe(PREVIOUS_URL);
     expect(cmd.getWithAuthorization()).toBe(true);
   });
 
