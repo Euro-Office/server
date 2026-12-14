@@ -29,7 +29,7 @@
     "multer": "1.4.4",
     "multi-integer-range": "5.2.0",
     "multiparty": "4.2.3",
-    "mysql2": "3.13.0",
+    "mysql2": "3.23.1",
     "oracledb": "6.9.0",
     "pg": "8.14.0",
     "redis": "6.2.1",
