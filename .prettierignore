@@ -10,7 +10,6 @@ AdminPanel/client/src/pages/AiIntegration/js/plugins-ui.js
 *.min.js
 *.min.css
 package-lock.json
-npm-shrinkwrap.json
 *.log
 *.tmp
 *.temp

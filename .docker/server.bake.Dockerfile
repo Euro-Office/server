@@ -26,16 +26,16 @@ FROM web-base AS server
 
     ENV PRODUCT_VERSION=${PRODUCT_VERSION}
 
-    COPY server/Common/package.json server/Common/npm-shrinkwrap.json /server/Common/
+    COPY server/Common/package.json server/Common/package-lock.json /server/Common/
     RUN --mount=type=cache,target=/root/.npm cd /server/Common && npm ci
 
-    COPY server/DocService/package.json server/DocService/npm-shrinkwrap.json /server/DocService/
+    COPY server/DocService/package.json server/DocService/package-lock.json /server/DocService/
     RUN --mount=type=cache,target=/root/.npm cd /server/DocService && npm ci
 
-    COPY server/FileConverter/package.json server/FileConverter/npm-shrinkwrap.json /server/FileConverter/
+    COPY server/FileConverter/package.json server/FileConverter/package-lock.json /server/FileConverter/
     RUN --mount=type=cache,target=/root/.npm cd /server/FileConverter && npm ci
 
-    COPY server/Metrics/package.json server/Metrics/npm-shrinkwrap.json /server/Metrics/
+    COPY server/Metrics/package.json server/Metrics/package-lock.json /server/Metrics/
     RUN --mount=type=cache,target=/root/.npm cd /server/Metrics && npm ci
 
     COPY server/AdminPanel/server/package*.json /server/AdminPanel/server/
