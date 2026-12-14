@@ -15,5 +15,9 @@
     "assets": [
       "dictionaries/**/*"
     ]
+  },
+  "engines": {
+    "node": ">=26",
+    "npm": ">=11"
   }
 }

@@ -12,7 +12,7 @@ on:
       - 'DocService/sources/routes/static.js'
       - '.github/workflows/s3storageTests.yml'
       - '**/package.json'
-      - '**/npm-shrinkwrap.json'
+      - '**/package-lock.json'
 
 jobs:
   storage-tests:
@@ -84,9 +84,9 @@ jobs:
           node-version: '26'
           cache: 'npm'
           cache-dependency-path: |
-            ./npm-shrinkwrap.json
-            ./Common/npm-shrinkwrap.json
-            ./DocService/npm-shrinkwrap.json
+            ./package-lock.json
+            ./Common/package-lock.json
+            ./DocService/package-lock.json
 
       - name: Install modules
         run: |

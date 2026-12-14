@@ -28,7 +28,6 @@ module.exports = [
       'AdminPanel/client/src/pages/AiIntegration/js/plugins-ui.js',
       '*.min.js',
       'package-lock.json',
-      'npm-shrinkwrap.json',
       'SpellChecker/**',
       'Metrics/**'
     ]

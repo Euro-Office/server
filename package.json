@@ -60,5 +60,9 @@
     "3d-party-lic-report:Metrics": "run-s 3d-party-lic-json:Metrics 3d-party-lic-downloader 3d-party-lic-md",
     "3d-party-lic-report": "run-s 3d-party-lic-md-header 3d-party-lic-report:*",
     "build": "run-p install:*"
+  },
+  "engines": {
+    "node": ">=26",
+    "npm": ">=11"
   }
 }
