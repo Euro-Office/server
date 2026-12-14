@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import {getApiBasePath, getDocServicePath} from '../utils/paths';
 
 const API_BASE_PATH = getApiBasePath();

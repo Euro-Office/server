@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import {Provider} from 'react-redux';
 import {useState} from 'react';
 import {Routes, Route, Navigate, BrowserRouter} from 'react-router-dom';
