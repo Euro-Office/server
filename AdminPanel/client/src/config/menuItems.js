@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import WOPISettings from '../pages/WOPISettings/WOPISettings';
 import Expiration from '../pages/Expiration/Expiration';
 import SecuritySettings from '../pages/SecuritySettings/SecuritySettings';
