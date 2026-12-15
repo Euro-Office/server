@@ -456,7 +456,12 @@ CRecalcIndex.prototype = {
   }
 };
 
-function updatePresenceCounters(ctx, conn, val) {
+/**
+ * @param {object} [opt_done] - kept across the retries of one close: the counters marked in it
+ *   were changed already and are not changed again
+ */
+function updatePresenceCounters(ctx, conn, val, opt_done) {
+  const done = opt_done || {};
   return co(function* () {
     let aggregationCtx;
     if (tenantManager.isMultitenantMode(ctx) && !tenantManager.isDefaultTenant(ctx)) {
@@ -465,41 +470,38 @@ function updatePresenceCounters(ctx, conn, val) {
       aggregationCtx.init(tenantManager.getDefautTenant(), ctx.docId, ctx.userId);
       //yield ctx.initTenantCache(); //no need.only global config
     }
+    let incrCount, getCount, gaugeName;
     if (utils.isLiveViewer(conn)) {
-      yield editorStat.incrLiveViewerConnectionsCountByShard(ctx, SHARD_ID, val);
-      if (aggregationCtx) {
-        yield editorStat.incrLiveViewerConnectionsCountByShard(aggregationCtx, SHARD_ID, val);
-      }
-      if (clientStatsD) {
-        const countLiveView = yield editorStat.getLiveViewerConnectionsCount(ctx, connections);
-        clientStatsD.gauge('expireDoc.connections.liveview', countLiveView);
-      }
+      incrCount = countCtx => editorStat.incrLiveViewerConnectionsCountByShard(countCtx, SHARD_ID, val);
+      getCount = () => editorStat.getLiveViewerConnectionsCount(ctx, connections);
+      gaugeName = 'expireDoc.connections.liveview';
     } else if (conn.isCloseCoAuthoring || (conn.user && conn.user.view)) {
-      yield editorStat.incrViewerConnectionsCountByShard(ctx, SHARD_ID, val);
-      if (aggregationCtx) {
-        yield editorStat.incrViewerConnectionsCountByShard(aggregationCtx, SHARD_ID, val);
-      }
-      if (clientStatsD) {
-        const countView = yield editorStat.getViewerConnectionsCount(ctx, connections);
-        clientStatsD.gauge('expireDoc.connections.view', countView);
-      }
+      incrCount = countCtx => editorStat.incrViewerConnectionsCountByShard(countCtx, SHARD_ID, val);
+      getCount = () => editorStat.getViewerConnectionsCount(ctx, connections);
+      gaugeName = 'expireDoc.connections.view';
     } else {
-      yield editorStat.incrEditorConnectionsCountByShard(ctx, SHARD_ID, val);
-      if (aggregationCtx) {
-        yield editorStat.incrEditorConnectionsCountByShard(aggregationCtx, SHARD_ID, val);
-      }
-      if (clientStatsD) {
-        const countEditors = yield editorStat.getEditorConnectionsCount(ctx, connections);
-        clientStatsD.gauge('expireDoc.connections.edit', countEditors);
-      }
+      incrCount = countCtx => editorStat.incrEditorConnectionsCountByShard(countCtx, SHARD_ID, val);
+      getCount = () => editorStat.getEditorConnectionsCount(ctx, connections);
+      gaugeName = 'expireDoc.connections.edit';
+    }
+    if (!done.shard) {
+      yield incrCount(ctx);
+      done.shard = true;
+    }
+    if (aggregationCtx && !done.aggregation) {
+      yield incrCount(aggregationCtx);
+      done.aggregation = true;
+    }
+    if (clientStatsD) {
+      clientStatsD.gauge(gaugeName, yield getCount());
     }
   });
 }
-function addPresence(ctx, conn, updateCunters) {
+function addPresence(ctx, conn, updateCunters, opt_countersDone) {
   return co(function* () {
     yield editorData.addPresence(ctx, conn.docId, conn.user.id, utils.getConnectionInfoStr(conn));
     if (updateCunters) {
-      yield updatePresenceCounters(ctx, conn, 1);
+      yield updatePresenceCounters(ctx, conn, 1, opt_countersDone);
     }
   });
 }
@@ -511,10 +513,10 @@ async function updatePresence(ctx, conn) {
     return await editorData.addPresence(ctx, conn.docId, conn.user.id, utils.getConnectionInfoStr(conn));
   }
 }
-function removePresence(ctx, conn) {
+function removePresence(ctx, conn, opt_countersDone) {
   return co(function* () {
     yield editorData.removePresence(ctx, conn.docId, conn.user.id, conn.id);
-    yield updatePresenceCounters(ctx, conn, -1);
+    yield updatePresenceCounters(ctx, conn, -1, opt_countersDone);
   });
 }
 
@@ -764,6 +766,30 @@ function countDeadLetterRequeue(key) {
   deadLetterRequeues.set(key, {...entry, count, at: now});
   return count;
 }
+// A close, and the start of the save it triggers (canvasservice saveFromChanges),
+// are retried when Redis, the database or the queue fails: otherwise the save of
+// the last editor's changes never starts, and the departed editor stays present
+// until the presence expires (for good if Redis lost its data). The wait
+// doubles from 1 s up to 1 min; after the last attempt (about 54 min in all)
+// it is given up and the changes wait for the next open. Each wait is spread by
+// up to 20% either way, so that the closes that failed together (one outage)
+// do not all come back to Redis or the database at the same moment.
+const CLOSE_SAVE_RETRY_MIN_DELAY_MS = 1000;
+const CLOSE_SAVE_RETRY_MAX_DELAY_MS = 60000;
+const CLOSE_SAVE_RETRY_MAX_ATTEMPTS = 60;
+const CLOSE_SAVE_RETRY_JITTER = 0.2;
+/**
+ * @param {number} attempt - the failed attempt, from 1
+ * @param {function(): number} [opt_random] - a number in [0, 1); Math.random by default
+ * @returns {number} milliseconds to wait before the next attempt
+ */
+function getCloseSaveRetryDelay(attempt, opt_random) {
+  const random = opt_random ? opt_random() : Math.random();
+  const delay = Math.min(CLOSE_SAVE_RETRY_MIN_DELAY_MS * 2 ** (attempt - 1), CLOSE_SAVE_RETRY_MAX_DELAY_MS);
+  return Math.round(delay * (1 - CLOSE_SAVE_RETRY_JITTER + 2 * CLOSE_SAVE_RETRY_JITTER * random));
+}
+exports.CLOSE_SAVE_RETRY_MAX_ATTEMPTS = CLOSE_SAVE_RETRY_MAX_ATTEMPTS;
+exports.getCloseSaveRetryDelay = getCloseSaveRetryDelay;
 function* addDelayed(data, ttl, opt_queue, opt_requireConfirm) {
   const realQueue = opt_queue ? opt_queue : queue;
   yield realQueue.addDelayed(data, ttl, opt_requireConfirm);
@@ -1986,6 +2012,8 @@ exports.changeConnectionInfo = changeConnectionInfo;
 exports.signToken = signToken;
 exports.publish = publish;
 exports.addTask = addTask;
+// This process's own task queue (undefined in a process that did not install the server).
+exports.getTaskQueue = () => queue;
 exports.addDelayed = addDelayed;
 exports.removeResponse = removeResponse;
 exports.hasEditors = hasEditors;
@@ -2180,7 +2208,7 @@ exports.install = function (server, app, callbackFunction) {
                 yield* checkEndAuthLock(ctx, data.unlock, data.isSave, docId, conn.user.id, data.releaseLocks, data.deleteIndex, conn);
                 break;
               case 'close':
-                yield* closeDocument(ctx, conn);
+                yield* closeDocumentWithRetry(ctx, conn);
                 break;
               case 'openDocument': {
                 const cmd = new commonDefines.InputCommand(data.message);
@@ -2246,19 +2274,7 @@ exports.install = function (server, app, callbackFunction) {
       });
       conn.on('disconnect', reason => {
         return co(function* () {
-          const ctx = new operationContext.Context();
-          try {
-            ctx.initFromConnection(conn);
-            if (socketIoClosing) {
-              // Exiting: keep the editor data for a reconnect elsewhere, as a killed process would (see absentUsers.js).
-              ctx.logger.info('closeDocument skipped: the server is shutting down');
-              return;
-            }
-            yield ctx.initTenantCache();
-            yield* closeDocument(ctx, conn, reason);
-          } catch (err) {
-            ctx.logger.error('Error conn close:', err);
-          }
+          yield* closeDocumentWithRetry(new operationContext.Context(), conn, reason);
         });
       });
 
@@ -2296,13 +2312,64 @@ exports.install = function (server, app, callbackFunction) {
   });
 
   /**
+   * Runs closeDocument, again after a failure (see getCloseSaveRetryDelay), for a disconnect (reason set)
+   * and for the client's 'close' message (no reason).
+   * @param ctx
+   * @param conn
+   * @param [reason] - the reason of the disconnection
+   */
+  function* closeDocumentWithRetry(ctx, conn, reason) {
+    // The steps a failed attempt already did, so that a retry does not repeat them.
+    const closeState = {};
+    for (let attempt = 1; ; ++attempt) {
+      try {
+        ctx.initFromConnection(conn);
+        // A client's 'close' (no reason) still runs its first attempt, as it always did: the client
+        // asked for it while its socket worked. A disconnect and any retry stop.
+        if (socketIoClosing && (reason || attempt > 1)) {
+          // Exiting: keep the editor data for a reconnect elsewhere, as a killed process would (see absentUsers.js).
+          if (attempt > 1) {
+            ctx.logger.warn('closeDocument retry stopped: the server is shutting down; the save is left to GC or to the next open');
+          } else {
+            ctx.logger.info('closeDocument skipped: the server is shutting down');
+          }
+          return;
+        }
+        if (!reason && attempt > 1 && conn.disconnected && !conn.isCloseCoAuthoring) {
+          // The editor left before its 'close' made it a viewer: its disconnect closed it as an editor.
+          ctx.logger.info('closeDocument retry stopped: the connection was closed as an editor meanwhile');
+          return;
+        }
+        yield ctx.initTenantCache();
+        yield* closeDocument(ctx, conn, reason, closeState);
+        if (attempt > 1) {
+          ctx.logger.info('closeDocument done on attempt %d', attempt);
+        }
+        return;
+      } catch (err) {
+        if (attempt >= CLOSE_SAVE_RETRY_MAX_ATTEMPTS) {
+          ctx.logger.error('Error conn close, giving up after %d attempts:', attempt, err);
+          return;
+        }
+        const delay = getCloseSaveRetryDelay(attempt);
+        ctx.logger.warn('Error conn close, attempt %d, next in %d ms:', attempt, delay, err);
+        yield utils.sleep(delay);
+      }
+    }
+  }
+
+  /**
    *
    * @param ctx
    * @param conn
    * @param reason - the reason of the disconnection (either client or server-side)
+   * @param {object} [opt_closeState] - kept across the retries of one close (see closeDocumentWithRetry).
+   *   The steps recorded in it are done and are not repeated: removing the presence also lowers the
+   *   connection counters, the removed locks are announced once, and the status callbacks reach the integrator.
    */
-  function* closeDocument(ctx, conn, reason) {
+  function* closeDocument(ctx, conn, reason, opt_closeState) {
     const tenForgottenFiles = ctx.getCfg('services.CoAuthoring.server.forgottenfiles', cfgForgottenFiles);
+    const closeState = opt_closeState || {};
 
     ctx.logger.info('Connection closed or timed out: reason = %s', reason);
     let userLocks,
@@ -2317,9 +2384,15 @@ exports.install = function (server, app, callbackFunction) {
     let localPresenceEmpty = false;
     let participantsTimestamp;
     const tmpUser = conn.user;
-    const isView = tmpUser.view;
+    if (!closeState.started) {
+      // as the close found them: a 'close' makes the editor a viewer, and its retry must still save as an editor
+      closeState.isView = tmpUser.view;
+      closeState.isCloseCoAuthoring = conn.isCloseCoAuthoring;
+      closeState.started = true; // last: a close that fails reading them reads them again
+    }
+    const isView = closeState.isView;
 
-    const isCloseCoAuthoringTmp = conn.isCloseCoAuthoring;
+    const isCloseCoAuthoringTmp = closeState.isCloseCoAuthoring;
     if (reason) {
       //Notify that participant has gone
       connections = _.reject(connections, el => {
@@ -2330,7 +2403,11 @@ exports.install = function (server, app, callbackFunction) {
       if (reconnected) {
         ctx.logger.info('reconnected');
       } else {
-        yield removePresence(ctx, conn);
+        if (!closeState.presenceRemoved) {
+          closeState.presenceCounters = closeState.presenceCounters || {};
+          yield removePresence(ctx, conn, closeState.presenceCounters);
+          closeState.presenceRemoved = true;
+        }
         hvals = yield editorData.getPresence(ctx, docId, connections);
         participantsTimestamp = Date.now();
         localPresenceEmpty = hvals.length <= 0;
@@ -2339,13 +2416,17 @@ exports.install = function (server, app, callbackFunction) {
         }
       }
     } else {
-      if (!conn.isCloseCoAuthoring && !isView) {
-        yield updatePresenceCounters(ctx, conn, -1); // counted as an editor until now, as a viewer below
+      // a retry after the socket closed only finishes the save: the disconnect removed the presence
+      if (!isCloseCoAuthoringTmp && !isView && !closeState.madeViewer && !conn.disconnected) {
+        closeState.editorCounters = closeState.editorCounters || {};
+        yield updatePresenceCounters(ctx, conn, -1, closeState.editorCounters); // counted as an editor until now, as a viewer below
         modifyConnectionEditorToView(ctx, conn);
         conn.isCloseCoAuthoring = true;
-        yield addPresence(ctx, conn, true);
+        closeState.viewerCounters = closeState.viewerCounters || {};
+        yield addPresence(ctx, conn, true, closeState.viewerCounters);
         const sessionToken = yield fillJwtByConnection(ctx, conn);
         sendDataRefreshToken(ctx, conn, sessionToken);
+        closeState.madeViewer = true;
       }
     }
 
@@ -2389,8 +2470,12 @@ exports.install = function (server, app, callbackFunction) {
           }
         }
         //Release locks
-        userLocks = yield removeUserLocks(ctx, docId, conn.user.id);
-        if (0 < userLocks.length) {
+        // kept for a retry: once removed, the locks are no longer in editorData to be found again
+        if (!closeState.userLocks) {
+          closeState.userLocks = yield removeUserLocks(ctx, docId, conn.user.id);
+        }
+        userLocks = closeState.userLocks;
+        if (0 < userLocks.length && !closeState.userLocksReleased) {
           //todo send nothing in case of close document
           //sendReleaseLock(conn, userLocks);
           yield publish(
@@ -2400,6 +2485,7 @@ exports.install = function (server, app, callbackFunction) {
             conn.user.id
           );
         }
+        closeState.userLocksReleased = true;
 
         // For this user, remove the Lock from the document
         yield* checkEndAuthLock(ctx, true, false, docId, conn.user.id);
@@ -2425,11 +2511,12 @@ exports.install = function (server, app, callbackFunction) {
             const noDelay = !reason || getIsShutdown();
             yield createSaveTimer(ctx, docId, tmpUser.idOriginal, userIndex, user_lcid, undefined, noDelay);
           } else if (needSendStatus) {
-            yield* cleanDocumentOnExitNoChanges(ctx, docId, tmpUser.idOriginal, userIndex);
+            closeState.closeStatus = closeState.closeStatus || {};
+            yield* cleanDocumentOnExitNoChanges(ctx, docId, tmpUser.idOriginal, userIndex, undefined, undefined, closeState.closeStatus);
           } else {
             yield* cleanDocumentOnExit(ctx, docId, false, userIndex);
           }
-        } else if (needSendStatus) {
+        } else if (needSendStatus && !closeState.outStatusSent) {
           yield sendStatusDocument(
             ctx,
             docId,
@@ -2437,6 +2524,7 @@ exports.install = function (server, app, callbackFunction) {
             new commonDefines.OutputAction(commonDefines.c_oAscUserAction.Out, tmpUser.idOriginal),
             userIndex
           );
+          closeState.outStatusSent = true;
         }
       } else {
         if (localPresenceEmpty) {

@@ -391,6 +391,9 @@ const checkDocumentExpire = function () {
       const expiredKeys = yield docsCoServer.editorData.getDocumentPresenceExpired();
       drainRequested = needsExpirationFollowUp(expiredKeys);
       if (expiredKeys.length > 0) {
+        // Not used for the save tasks: saveFromChanges publishes them on this process's own task
+        // queue, which outlives this run (a task this queue buffered after losing its connection
+        // would be dropped by the close below). It uses this one only in a process without a queue.
         queue = new queueService();
         yield queue.initPromise(true, false, false, false, false, false);
 
