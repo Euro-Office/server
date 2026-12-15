@@ -583,7 +583,10 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
   return res;
 }
 function* downloadFileFromStorage(ctx, strPath, dir, opt_specialDir) {
-  const list = yield storage.listObjects(ctx, strPath, opt_specialDir);
+  // S3 and Azure list by key prefix, so "docId" also matches "docId_<n>/" (earlier saves) and any docId that starts the same.
+  // Keep only the files inside strPath/, as storage-fs does.
+  const dirPrefix = strPath + '/';
+  const list = (yield storage.listObjects(ctx, strPath, opt_specialDir)).filter(file => file.startsWith(dirPrefix));
   ctx.logger.debug('downloadFileFromStorage list %s', list.toString());
   //create dirs
   const dirsToCreate = [];
@@ -1473,3 +1476,4 @@ exports.run = run;
 exports.ExecuteTask = ExecuteTask;
 //for tests
 exports.spawnProcess = spawnProcess;
+exports.downloadFileFromStorage = downloadFileFromStorage;
