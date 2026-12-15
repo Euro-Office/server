@@ -172,8 +172,11 @@ function expectCompleted(operationId = 'save-key') {
   expect(row.status_info).toBeLessThan(commonDefines.FINAL_SAVE_PENDING_STATUS_INFO);
   expect(finalSaveMarkers()).toContainEqual(expect.objectContaining({operationId, phase: 'accepted'}));
 }
-function fakeWopiHost({tokenValid = true} = {}) {
+// putFailures: how the next PutFile requests fail, in order: an HTTP status, or
+// 'timeout' for an error without one (as axios reports a timeout or a refused connection).
+function fakeWopiHost({tokenValid = true, putFailures = []} = {}) {
   const host = {locked: true, tokenValid, puts: 0, unlocks: 0};
+  const failures = [...putFailures];
   jest.spyOn(wopiClient, 'parseWopiCallback').mockReturnValue({
     userAuth: {wopiSrc: 'https://wopi.example.test/wopi/files/1', access_token: 'token', mode: 'edit'},
     commonInfo: {lockId: 'lock', fileInfo: {SupportsLocks: true, SupportsUpdate: true, BaseFileName: 'document.docx'}}
@@ -190,6 +193,12 @@ function fakeWopiHost({tokenValid = true} = {}) {
     };
     if ('PUT' === override) {
       host.puts++;
+      const failure = failures.shift();
+      if ('timeout' === failure) {
+        throw Object.assign(new Error('timeout of 1000ms exceeded'), {code: 'ECONNABORTED'});
+      } else if (failure) {
+        reject(failure);
+      }
     } else if ('UNLOCK' === override) {
       host.unlocks++;
     } else {
@@ -774,6 +783,87 @@ describe('final-save retries converge', () => {
     expect(host.unlocks).toBe(1);
     expect(storage.copyObject).toHaveBeenCalledTimes(1);
     expect(row).toBeNull();
+  });
+
+  test.each([503, 429, 500, 'timeout'])('WOPI: a PutFile that fails with %s is retried and the host gets the file', async failure => {
+    const host = fakeWopiHost({putFailures: [failure]});
+
+    await deliver(queued());
+    expect(delayed).toHaveLength(1);
+    expect(await drainRetries()).toBe(1);
+
+    expect(delayed).toHaveLength(0);
+    expect(host.puts).toBe(2);
+    expect(storage.copyObject).not.toHaveBeenCalled();
+    expectCompleted();
+  });
+
+  test('WOPI: a PutFile that keeps failing stores the forgotten file after the HTTP retry budget', async () => {
+    const {retries} = config.get('services.CoAuthoring.callbackBackoffOptions');
+    const host = fakeWopiHost({putFailures: Array(retries + 1).fill(503)});
+
+    await deliver(queued());
+    expect(await drainRetries()).toBe(retries);
+
+    expect(delayed).toHaveLength(0);
+    expect(host.puts).toBe(retries + 1);
+    expect(host.unlocks).toBe(1);
+    expect(storage.copyObject).toHaveBeenCalledTimes(1);
+    expect(row).toBeNull();
+  });
+
+  test.each([401, 404, 409, 413])('WOPI: a PutFile refused with %s is not retried and stores the forgotten file', async failure => {
+    const host = fakeWopiHost({putFailures: [failure]});
+
+    await deliver(queued());
+    await drainRetries();
+
+    expect(delayed).toHaveLength(0);
+    expect(host.puts).toBe(1);
+    expect(host.unlocks).toBe(1);
+    expect(storage.copyObject).toHaveBeenCalledTimes(1);
+    expect(row).toBeNull();
+  });
+
+  test('WOPI: a failed PutFile logs the file URL, not the stored access token', async () => {
+    const host = fakeWopiHost({putFailures: [503]});
+    // For WOPI the stored callback is the userAuth JSON, access token included.
+    jest
+      .spyOn(sqlBase.UserCallback.prototype, 'getCallbackByUserIndex')
+      .mockReturnValue(JSON.stringify({wopiSrc: 'https://wopi.example.test/wopi/files/1', access_token: 'secret-token'}));
+
+    await deliver(queued());
+    expect(await drainRetries()).toBe(1);
+
+    expect(host.puts).toBe(2);
+    const putError = errors.find(error => error.includes('sendServerRequest error'));
+    expect(putError).toContain('url = https://wopi.example.test/wopi/files/1;');
+    expect(errors.filter(error => error.includes('secret-token'))).toEqual([]);
+  });
+
+  test('WOPI: a PutFile that fails during shutdown is not retried', async () => {
+    const host = fakeWopiHost({putFailures: [503]});
+    jest.spyOn(docsCoServer, 'getIsShutdown').mockReturnValue(true);
+
+    await deliver(queued());
+
+    expect(delayed).toHaveLength(0);
+    expect(host.puts).toBe(1);
+    expect(storage.copyObject).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([503, 'timeout', 401])('wopiClient.putFile answers %s with null unless asked to rethrow', async failure => {
+    const host = fakeWopiHost({putFailures: [failure, failure]});
+    const ctx = new operationContext.Context();
+    ctx.initDefault();
+    const wopiParams = wopiClient.parseWopiCallback(ctx, '');
+    const args = [ctx, wopiParams, null, async () => ({readStream: {}}), 1, 'user', true, false, true];
+
+    // Forcesave and new-file templates keep the old answer.
+    await expect(wopiClient.putFile(...args)).resolves.toBeNull();
+    // The final save asks for the error, so its catch can decide to retry.
+    await expect(wopiClient.putFile(...args, undefined, true)).rejects.toThrow();
+    expect(host.puts).toBe(2);
   });
 
   test.each([

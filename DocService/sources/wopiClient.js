@@ -434,12 +434,22 @@ function getWopiErrorMessage(statusCode) {
       return 'Precondition Failed - lock token mismatch';
     case 413:
       return 'Payload Too Large - file size exceeds limits';
+    case 429:
+      return 'Too Many Requests - the host is rate limiting';
     case 500:
       return 'Internal server error or invalid proof keys';
     case 501:
       return 'Not Implemented - operation not supported';
+    case 502:
+      return 'Bad Gateway - the host is unreachable behind its proxy';
+    case 503:
+      return 'Service Unavailable - the host is temporarily down';
+    case 504:
+      return 'Gateway Timeout - the host did not answer its proxy';
     case 507:
       return 'Insufficient Storage - not enough storage space';
+    case undefined:
+      return 'No HTTP status - timeout or connection error';
     default:
       return 'Unknown error';
   }
@@ -892,7 +902,25 @@ function getConverterHtml(req, res) {
     }
   });
 }
-function putFile(ctx, wopiParams, data, dataStream, dataSize, userLastChangeId, isModifiedByUser, isAutosave, isExitSave, optContentTypeExt) {
+/**
+ * Sends the file to the WOPI host (PutFile).
+ * @param {boolean} [optRethrow] - Throw a failed request instead of returning null, so the
+ *   caller can retry it (the final save retries 429, 5xx and timeouts like a normal callback)
+ * @returns {Promise<object|null>} the response, or null if the file was not sent
+ */
+function putFile(
+  ctx,
+  wopiParams,
+  data,
+  dataStream,
+  dataSize,
+  userLastChangeId,
+  isModifiedByUser,
+  isAutosave,
+  isExitSave,
+  optContentTypeExt,
+  optRethrow
+) {
   return co(function* () {
     let postRes = null;
     try {
@@ -940,7 +968,12 @@ function putFile(ctx, wopiParams, data, dataStream, dataSize, userLastChangeId, 
       }
     } catch (err) {
       const errorMsg = getWopiErrorMessage(err.statusCode);
-      ctx.logger.error('wopi PutFile error status=%d (%s):', err.statusCode, errorMsg, err);
+      if (optRethrow) {
+        // The caller logs the error and decides whether to retry: log only what the status means here.
+        ctx.logger.warn('wopi PutFile error status=%s (%s): %s', err.statusCode ?? 'none', errorMsg, err.message);
+        throw err;
+      }
+      ctx.logger.error('wopi PutFile error status=%s (%s):', err.statusCode ?? 'none', errorMsg, err);
     } finally {
       ctx.logger.info('wopi PutFile end');
     }
