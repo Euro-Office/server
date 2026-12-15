@@ -113,6 +113,30 @@ describe('POST /docbuilder', () => {
     expect(res.statusCode).toBe(404);
   });
 
+  test.each([
+    ['document', {document: {key: 'k', url: 'https://host.example/a.docx'}, editorConfig: {mode: 'view'}}],
+    ['editorConfig', {editorConfig: {mode: 'view'}, url: 'https://host.example/script.docbuilder'}],
+    ['fileInfo', {fileInfo: {LastModifiedTime: '1'}, url: 'https://host.example/script.docbuilder'}],
+    ['a ds_ field', {ds_sessionId: 's', url: 'https://host.example/script.docbuilder'}],
+    ['document in its payload', {payload: {document: {key: 'k'}}, url: 'https://host.example/script.docbuilder'}],
+    ['document in its query', {query: {document: {key: 'k'}}, url: 'https://host.example/script.docbuilder'}]
+  ])('does not start a job for a token with %s when the Document Builder API is on', async (_name, payload) => {
+    useConfig(tenantConfig({enable: true}));
+    const res = makeResponse();
+    await converterService.builder(makeRequest({token: signedToken(payload)}), res);
+    expect(taskCreated).toBe(false);
+    expect(res.statusCode).not.toBe(404);
+  });
+
+  test('looks only at the token, not at fields sent next to it', async () => {
+    const tenant = tenantConfig({enable: true});
+    tenant.services.CoAuthoring.server.tokenRequiredParams = false;
+    useConfig(tenant);
+    const res = makeResponse();
+    await converterService.builder(makeRequest({token: scriptToken(), document: {key: 'k'}}), res);
+    expect(taskCreated).toBe(true);
+  });
+
   test('handles requests when an admin switched it on', async () => {
     useConfig(tenantConfig({enable: true}));
     const res = makeResponse();

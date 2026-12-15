@@ -1704,6 +1704,7 @@ function getRequestParams(ctx, req, _opt_isNotInBody, opt_allowWopi) {
           res.code = constants.NO_ERROR;
           res.isDecoded = true;
           res.isWopi = checkJwtRes.isWopi;
+          res.decoded = checkJwtRes.decoded;
           if (tenTokenRequiredParams) {
             res.params = {};
           }
