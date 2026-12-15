@@ -2235,7 +2235,10 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
               try {
                 if (wopiParams) {
                   if (outputSfc.getUrl()) {
-                    replyStr = yield processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, !notModified, false, true);
+                    // A failed PutFile is thrown into the catch below, so 429, 5xx and
+                    // timeouts are retried like a normal callback; 401, 409 and other
+                    // refusals still go to the forgotten file.
+                    replyStr = yield processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, !notModified, false, true, true);
                   } else {
                     replyStr = JSON.stringify({error: 1, descr: 'wopi: no file'});
                   }
@@ -2243,7 +2246,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
                   replyStr = yield docsCoServer.sendServerRequest(ctx, uri, outputSfc, checkAndFixAuthorizationLength);
                 }
               } catch (err) {
-                ctx.logger.error('sendServerRequest error: url = %s;data = %j', uri, outputSfc, err);
+                // For WOPI, uri is the stored userAuth JSON with the access token: log only wopiSrc.
+                const logUri = wopiParams ? wopiParams.userAuth?.wopiSrc : uri;
+                ctx.logger.error('sendServerRequest error: url = %s;data = %j', logUri, outputSfc, err);
                 const retryHttpStatus = new MultiRange(tenCallbackBackoffOptions.httpStatus);
                 if (!isEncrypted && !docsCoServer.getIsShutdown() && (!err.statusCode || retryHttpStatus.has(err.statusCode.toString()))) {
                   // Count only HTTP attempts here: infrastructure retries must
@@ -2587,7 +2592,11 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
   ctx.logger.debug('End commandSfcCallback');
   return replyStr;
 });
-function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, isModifiedByUser, isAutosave, isExitSave) {
+/**
+ * @param {boolean} [optRethrow] - Throw a failed PutFile so the caller can retry it, instead of
+ *   answering {"error": 1}
+ */
+function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, isModifiedByUser, isAutosave, isExitSave, optRethrow) {
   let res = '{"error": 1}';
   const metadata = yield storage.headObject(ctx, savePathDoc);
   const streamFactory = () => storage.createReadStream(ctx, savePathDoc);
@@ -2600,7 +2609,9 @@ function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChange
     userLastChangeId,
     isModifiedByUser,
     isAutosave,
-    isExitSave
+    isExitSave,
+    undefined,
+    optRethrow
   );
   if (postRes) {
     res = '{"error": 0}';
