@@ -457,6 +457,20 @@ function convertRequestXml(req, res) {
   return convertRequest(req, res, false);
 }
 
+// Fields of a token that opens a document in the editors (the editor config, WOPI file info and session fields).
+const DOCUMENT_OPENING_FIELDS = ['document', 'editorConfig', 'fileInfo'];
+/**
+ * Whether a decoded token carries fields for opening a document, at its top level or in its payload or query.
+ * @param {object} decoded the decoded token
+ * @returns {boolean}
+ */
+function isDocumentOpeningToken(decoded) {
+  const parts = [decoded, decoded?.payload, decoded?.query];
+  return parts.some(
+    part => part && typeof part === 'object' && Object.keys(part).some(name => DOCUMENT_OPENING_FIELDS.includes(name) || name.startsWith('ds_'))
+  );
+}
+
 function builderRequest(req, res) {
   return co(function* () {
     const ctx = new operationContext.Context();
@@ -485,6 +499,11 @@ function builderRequest(req, res) {
       ctx.setDocId(docId);
 
       let error = authRes.code;
+      // A token for opening a document is no builder request, also when it is signed with the request secret.
+      if (error === constants.NO_ERROR && authRes.isDecoded && isDocumentOpeningToken(authRes.decoded)) {
+        ctx.logger.warn('builderRequest refused: the token carries fields for opening a document');
+        error = constants.VKEY;
+      }
       let urls;
       let end = false;
       const needCreateId = !docId;
