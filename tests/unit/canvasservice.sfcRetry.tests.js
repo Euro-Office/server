@@ -607,6 +607,148 @@ describe('final-save retries converge', () => {
     expectCompleted();
   });
 
+  // server#74: a storage read that fails while the callback is built must not
+  // end the save as Corrupted: an integrator that answers {"error":0} to it
+  // would make the server delete the changes it never received.
+  test.each(['listObjects', 'getObject', 'getSignedUrl'])(
+    'a storage %s error while building the callback is retried, not sent as status 3',
+    async method => {
+      storage[method].mockRejectedValueOnce(new Error(`storage ${method} unavailable`));
+
+      await deliver(queued());
+
+      expect(docsCoServer.sendServerRequest).not.toHaveBeenCalled();
+      expect(changesLeft).toBe(true);
+      expect(row.status).toBe(SaveVersion);
+      expect(row.status_info).toBe(12);
+      expect(delayed).toHaveLength(1);
+
+      expect(await drainRetries()).toBe(1);
+      expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+      const outputSfc = docsCoServer.sendServerRequest.mock.calls[0][2];
+      expect(outputSfc.getStatus()).toBe(docsCoServer.c_oAscServerStatus.MustSave);
+      expect(outputSfc.getUrl()).toBe('https://storage.example.test/signed');
+      expectCompleted();
+      expect(changesLeft).toBe(false);
+    }
+  );
+
+  test('a storage outage that outlasts the retries leaves the changes to the next open', async () => {
+    storage.listObjects.mockRejectedValue(new Error('storage unavailable'));
+    // During a shutdown the save holds an entry in the shutdown set.
+    docsCoServer.getIsShutdown.mockReturnValue(true);
+    jest.spyOn(docsCoServer.editorStat, 'removeShutdown').mockResolvedValue(undefined);
+    jest.spyOn(docsCoServer.editorData, 'clearSavedCallbackAccepted');
+    const {infraRetries} = config.get('services.CoAuthoring.callbackBackoffOptions');
+
+    await deliver(queued());
+    expect(await drainRetries({limit: infraRetries + 10})).toBe(infraRetries);
+
+    expect(delayed).toHaveLength(0);
+    expect(errors.filter(line => line.includes('giving up'))).toHaveLength(1);
+    // One error line per attempt: receiveTask's, not a second one from the
+    // callback builder.
+    expect(errors.filter(line => line.includes('receiveTask error'))).toHaveLength(infraRetries + 1);
+    expect(errors.filter(line => line.includes('Error commandSfcCallback'))).toHaveLength(0);
+    expect(docsCoServer.sendServerRequest).not.toHaveBeenCalled();
+    expect(changesLeft).toBe(true);
+    expect(row.status).toBe(SaveVersion);
+    expect(row.status_info).toBe(12);
+    // Giving up releases the save's state, its shutdown entry (only then), and
+    // tells waiting editors the save did not go through.
+    expect(docsCoServer.editorData.clearSavedCallbackAccepted).toHaveBeenCalledWith(expect.anything(), DOC_ID, 'save-key');
+    expect(docsCoServer.editorStat.removeShutdown).toHaveBeenCalledTimes(1);
+    expect(docsCoServer.publish).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({type: commonDefines.c_oPublishType.updateVersion, docId: DOC_ID, success: false})
+    );
+  });
+
+  test.each(['blip', 'outage'])('a storage %s after the UpdateVersion write keeps the changes', async kind => {
+    // The first attempt writes UpdateVersion with its pending marker, then a
+    // Redis read fails: the retry finds the row already changed.
+    docsCoServer.editorData.getForceSave.mockRejectedValueOnce(new Error('redis unavailable'));
+    if (kind === 'blip') {
+      storage.listObjects.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('storage unavailable'));
+    }
+
+    await deliver(queued());
+    expect(row.status).toBe(UpdateVersion);
+    expect(finalSaveMarkers().at(-1)).toEqual(expect.objectContaining({operationId: 'save-key', phase: 'sending'}));
+    expect(delayed).toHaveLength(1);
+    if (kind === 'outage') {
+      storage.listObjects.mockRejectedValue(new Error('storage unavailable'));
+    }
+
+    // The retry takes its own UpdateVersion row over and fails to read storage.
+    expect(await drainRetries({limit: 1})).toBe(1);
+    expect(docsCoServer.sendServerRequest).not.toHaveBeenCalled();
+    expect(changesLeft).toBe(true);
+    expect(row.status).toBe(UpdateVersion);
+    expect(delayed).toHaveLength(1);
+
+    const {infraRetries} = config.get('services.CoAuthoring.callbackBackoffOptions');
+    await drainRetries({limit: infraRetries + 10});
+    expect(delayed).toHaveLength(0);
+    if (kind === 'blip') {
+      expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+      const outputSfc = docsCoServer.sendServerRequest.mock.calls[0][2];
+      expect(outputSfc.getStatus()).toBe(docsCoServer.c_oAscServerStatus.MustSave);
+      expect(outputSfc.getUrl()).toBe('https://storage.example.test/signed');
+      expectCompleted();
+      expect(changesLeft).toBe(false);
+    } else {
+      // Given up: the row goes back to SaveVersion for the next open to resume.
+      expect(errors.filter(line => line.includes('giving up'))).toHaveLength(1);
+      expect(docsCoServer.sendServerRequest).not.toHaveBeenCalled();
+      expect(changesLeft).toBe(true);
+      expect(row.status).toBe(SaveVersion);
+      expect(row.status_info).toBe(12);
+      expect(docsCoServer.publish).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({type: commonDefines.c_oPublishType.updateVersion, docId: DOC_ID, success: false})
+      );
+    }
+  });
+
+  // Only a tracked final save is retried.  A forcesave keeps reporting the
+  // failure at once, and the session goes on; an encrypted save is answered
+  // synchronously and cannot be retried.
+  test('a storage error while building a forcesave callback is reported once, not retried', async () => {
+    row.status = Ok;
+    row.status_info = constants.NO_ERROR;
+    storage.listObjects.mockRejectedValueOnce(new Error('storage unavailable'));
+
+    const {ack} = await deliver(queued({c: 'sfcm'}));
+
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(delayed).toHaveLength(0);
+    expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+    const outputSfc = docsCoServer.sendServerRequest.mock.calls[0][2];
+    expect(outputSfc.getStatus()).toBe(docsCoServer.c_oAscServerStatus.CorruptedForce);
+    expect(outputSfc.getUrl()).toBeUndefined();
+    expect(changesLeft).toBe(true);
+    expect(row.status).toBe(Ok);
+  });
+
+  test('a storage error while building an encrypted save callback is answered, not thrown', async () => {
+    row.status = Ok;
+    row.status_info = constants.NO_ERROR;
+    storage.listObjects.mockRejectedValueOnce(new Error('storage unavailable'));
+    docsCoServer.sendServerRequest.mockResolvedValue('{"error":1}');
+    const ctx = new operationContext.Context();
+    ctx.setTenant(tenant);
+
+    const reply = await canvasservice.commandSfcCallback(ctx, command(), false, true);
+
+    expect(reply).toBe('{"error":1}');
+    expect(delayed).toHaveLength(0);
+    expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+    const outputSfc = docsCoServer.sendServerRequest.mock.calls[0][2];
+    expect(outputSfc.getStatus()).toBe(docsCoServer.c_oAscServerStatus.Corrupted);
+    expect(outputSfc.getUrl()).toBeUndefined();
+  });
+
   test('a delivery redelivered after the worker died past the UpdateVersion write completes', async () => {
     row.status = UpdateVersion;
     row.status_info = minute();
