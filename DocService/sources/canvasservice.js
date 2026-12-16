@@ -815,9 +815,10 @@ function* takeOverAbandonedSave(ctx, docId, row, resumeTask, reloadTask) {
   const ownedHoldMask = {...holdTask, additional: holdMask.additional};
   if (!held && commonDefines.FINAL_SAVE_TAKEOVER_STATUS_INFO === row.status_info) {
     // Taking an interrupted hold over writes the values the row already has
-    // (the open's upsert set last_open_date in the same second), which MySQL
-    // and MariaDB report as 0 rows: they count changed rows, not matched ones.
-    // Tell an unchanged hold from a row that changed meanwhile.
+    // (the open's upsert set last_open_date in the same second). MySQL and
+    // MariaDB count only changed rows unless FOUND_ROWS is on (the connector
+    // turns it on). Keep this re-check as a safety net in case it is off:
+    // tell an unchanged hold from a row that changed meanwhile.
     const selectRes = yield taskResult.select(ctx, docId);
     held = selectRes.length > 0 && taskResultMatchesMask(selectRes[0], ownedHoldMask);
   }
@@ -2402,8 +2403,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
         // A restore of the values the row already has (it is SaveVersion and
         // no marker is added: a retry without a callback, editors present, no
         // `additional` column) changes nothing if an open refreshed
-        // last_open_date in the same second, and MySQL and MariaDB report that
-        // as 0 rows: they count changed rows, not matched ones.
+        // last_open_date in the same second. MySQL and MariaDB count only
+        // changed rows unless FOUND_ROWS is on (the connector turns it on).
+        // Keep this re-check as a safety net in case it is off.
         const unchanged =
           currentRes.length > 0 &&
           !updateIfTask.additional &&

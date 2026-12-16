@@ -53,7 +53,11 @@ const connectionConfiguration = {
   charset: configSql.get('charset'),
   connectionLimit: configSql.get('connectionlimit'),
   timezone: 'Z',
-  flags: '-FOUND_ROWS'
+  // affectedRows of an UPDATE must count matched rows, not changed rows, as on the
+  // other databases: callers read it as "the row exists / still matches". Without
+  // FOUND_ROWS, a write of unchanged values (e.g. a redelivered converter response
+  // in the same second) reports 0 and is taken for a missing or lost row.
+  flags: 'FOUND_ROWS'
 };
 
 const additionalOptions = config.util.cloneDeep(configSql.get('mysqlExtraOptions'));
@@ -202,9 +206,11 @@ async function upsert(ctx, task) {
     `ON DUPLICATE KEY UPDATE ${updateStatement}`;
 
   const result = await executeQuery(ctx, sqlCommand, values, true);
+  // ON DUPLICATE KEY UPDATE reports 1 for an insert and 2 for an update. With FOUND_ROWS
+  // an update that changes nothing also reports 1; that cannot happen here because the
+  // update always increments user_index.
+  // https://dev.mysql.com/doc/refman/8.4/en/insert-on-duplicate.html
   const insertId = result.affectedRows === 1 ? task.userIndex : result.insertId;
-  //if CLIENT_FOUND_ROWS don't specify 1 row is inserted , 2 row is updated, and 0 row is set to its current values
-  //http://dev.mysql.com/doc/refman/5.7/en/insert-on-duplicate.html
   const isInsert = result.affectedRows === 1;
 
   return {isInsert, insertId};
