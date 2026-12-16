@@ -75,6 +75,7 @@ const utils = require('../../Common/sources/utils');
 
 const ctx = {tenant: 'localhost', getCfg: (_key, fallback) => fallback, logger: {debug() {}, warn() {}, error() {}}};
 const docId = 'session-access-handler-doc';
+const startupTimers = [];
 
 async function connect(user) {
   const handlers = {};
@@ -112,15 +113,25 @@ describe('the connection handler keeps a connection within the rights of its fir
     jest.spyOn(sqlBase, 'getTableColumns').mockResolvedValue(schema);
     jest.spyOn(docsCoServer.editorData, 'connect').mockResolvedValue(undefined);
     jest.spyOn(docsCoServer.editorStat, 'connect').mockResolvedValue(undefined);
-    await new Promise(resolve => docsCoServer.install({}, {}, resolve));
+    // install() schedules its periodic jobs with setTimeout; keep the handles so afterAll can stop them.
+    const realSetTimeout = global.setTimeout;
+    const setTimeoutSpy = jest.spyOn(global, 'setTimeout').mockImplementation((...args) => {
+      const timer = realSetTimeout(...args);
+      startupTimers.push(timer);
+      return timer;
+    });
+    try {
+      await new Promise(resolve => docsCoServer.install({}, {}, resolve));
+    } finally {
+      setTimeoutSpy.mockRestore();
+    }
     expect(typeof mockSocketIo.connection).toBe('function');
   });
 
   afterEach(() => jest.restoreAllMocks());
 
-  afterAll(async () => {
-    docsCoServer.cancelStartup();
-    await docsCoServer.close();
+  afterAll(() => {
+    startupTimers.forEach(timer => clearTimeout(timer));
   });
 
   test('a viewer cannot start a forced save', async () => {
