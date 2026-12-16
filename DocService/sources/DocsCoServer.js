@@ -90,6 +90,7 @@ const gc = require('./gc');
 const shutdown = require('./shutdown');
 const pubsubService = require('./pubsubRabbitMQ');
 const wopiClient = require('./wopiClient');
+const sessionAccess = require('./sessionAccess');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
 const operationContext = require('./../../Common/sources/operationContext');
 const tenantManager = require('./../../Common/sources/tenantManager');
@@ -533,9 +534,8 @@ function fillJwtByConnection(ctx, conn) {
     doc.fileType = conn.signedFileType;
     const edit = payload.editorConfig;
     //todo
-    //edit.callbackUrl = callbackUrl;
     //edit.lang = conn.lang;
-    //edit.mode = conn.mode;
+    Object.assign(edit, sessionAccess.getSessionAccess(conn));
     const user = edit.user;
     user.id = conn.user.idOriginal;
     user.name = conn.user.username;
@@ -1254,7 +1254,7 @@ function* startRPC(ctx, conn, responseKey, data) {
   switch (data.type) {
     case 'sendForm': {
       let forceSaveRes;
-      if (conn.user) {
+      if (sessionAccess.mayStartSave(ctx, conn)) {
         //isPrint - to remove forms
         const jsonParams = {documentLayout: {isPrint: true}};
         forceSaveRes = yield startForceSave(
@@ -1821,6 +1821,7 @@ exports.resetForceSaveAfterChanges = resetForceSaveAfterChanges;
 exports.getExternalChangeInfo = getExternalChangeInfo;
 exports.checkJwt = checkJwt;
 exports.getRequestParams = getRequestParams;
+exports.fillJwtByConnection = fillJwtByConnection;
 exports.checkJwtHeader = checkJwtHeader;
 
 async function encryptPasswordParams(ctx, data) {
@@ -2000,7 +2001,7 @@ exports.install = function (server, app, callbackFunction) {
                 break;
               case 'forceSaveStart': {
                 let forceSaveRes;
-                if (conn.user) {
+                if (sessionAccess.mayStartSave(ctx, conn)) {
                   forceSaveRes = yield startForceSave(
                     ctx,
                     docId,
@@ -2749,9 +2750,7 @@ exports.install = function (server, app, callbackFunction) {
     }
     if (decoded.editorConfig) {
       const edit = decoded.editorConfig;
-      if (null != edit.callbackUrl) {
-        data.documentCallbackUrl = edit.callbackUrl;
-      }
+      sessionAccess.setCallbackUrlFromToken(data, edit);
       if (null != edit.lang) {
         data.lang = edit.lang;
       }
@@ -2921,6 +2920,10 @@ exports.install = function (server, app, callbackFunction) {
       let wopiParams = null,
         wopiParamsFull = null,
         openedAtStr;
+      //todo minimize select calls on opening
+      const result = yield taskResult.select(ctx, docId);
+      const resultRow = result.length > 0 ? result[0] : null;
+      sessionAccess.restoreCallbackUrl(ctx, data, resultRow);
       if (data.documentCallbackUrl) {
         wopiParams = wopiClient.parseWopiCallback(ctx, data.documentCallbackUrl);
         if (wopiParams && wopiParams.userAuth) {
@@ -2937,9 +2940,6 @@ exports.install = function (server, app, callbackFunction) {
           cmd.setWithAuthorization(true);
         }
       }
-      //todo minimize select calls on opening
-      const result = yield taskResult.select(ctx, docId);
-      const resultRow = result.length > 0 ? result[0] : null;
       if (wopiParams) {
         if (resultRow && resultRow.callback) {
           wopiParamsFull = wopiClient.parseWopiCallback(ctx, data.documentCallbackUrl, resultRow.callback);
