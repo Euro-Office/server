@@ -43,17 +43,17 @@ describe('what a session token fixes for a reconnect', () => {
 });
 
 describe('where the callback address of a connection comes from', () => {
-  const attacker = 'https://attacker.example/collect';
+  const clientUrl = 'https://client.example/track';
 
   test('a reconnect cannot name one', () => {
-    const data = {docid: 'd', documentCallbackUrl: attacker};
+    const data = {docid: 'd', documentCallbackUrl: clientUrl};
     sessionAccess.setCallbackUrlFromToken(data, {ds_sessionTimeConnect: 1});
     expect(data).not.toHaveProperty('documentCallbackUrl');
     expect(data.docid).toBe('d');
   });
 
   test('opening a document takes it from the token', () => {
-    const data = {documentCallbackUrl: attacker};
+    const data = {documentCallbackUrl: clientUrl};
     sessionAccess.setCallbackUrlFromToken(data, {callbackUrl: 'https://host.example/track'});
     expect(data.documentCallbackUrl).toBe('https://host.example/track');
   });
@@ -79,7 +79,7 @@ describe('where the callback address of a connection comes from', () => {
   });
 
   test('a reconnect to a document without a stored one gets none', () => {
-    const data = reconnect({indexUser: 2}, {documentCallbackUrl: attacker});
+    const data = reconnect({indexUser: 2}, {documentCallbackUrl: clientUrl});
     sessionAccess.restoreCallbackUrl(ctx, data, null);
     expect(data.documentCallbackUrl).toBeUndefined();
   });

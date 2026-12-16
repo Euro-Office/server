@@ -192,7 +192,7 @@ describe('the connection handler keeps a connection within the rights of its fir
       token: 'x',
       jwtSession,
       docid: docId,
-      documentCallbackUrl: 'https://attacker.example/collect',
+      documentCallbackUrl: 'https://client.example/track',
       mode: 'edit',
       permissions: {edit: false},
       user: {id: 'u1', username: 'Viewer'},
