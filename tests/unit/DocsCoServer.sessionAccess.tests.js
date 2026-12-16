@@ -1,0 +1,143 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Euro-Office contributors
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+'use strict';
+
+const {describe, expect, test} = require('@jest/globals');
+const jwt = require('../../DocService/node_modules/jsonwebtoken');
+const docsCoServer = require('../../DocService/sources/DocsCoServer');
+const sessionAccess = require('../../DocService/sources/sessionAccess');
+
+const ctx = {tenant: 'session-access-test', getCfg: (_key, fallback) => fallback, logger: {debug() {}, warn() {}, error() {}}};
+
+const connection = (user, extra = {}) => ({
+  docId: 'session-access-doc',
+  permissions: {edit: true},
+  user: {idOriginal: 'u1', id: 'u11', username: 'User', indexUser: 1, ...user},
+  ...extra
+});
+
+const constants = require('../../Common/sources/constants');
+
+const stored = (...entries) => entries.map(([userIndex, callback]) => constants.CHAR_DELIMITER + JSON.stringify({userIndex, callback})).join('');
+const wopiAuth = token => JSON.stringify({wopiSrc: 'https://wopi.example/files/1', access_token: token});
+
+describe('what a session token fixes for a reconnect', () => {
+  test('a viewer stays a viewer', () => {
+    expect(sessionAccess.getSessionAccess(connection({view: true}))).toEqual({mode: 'view'});
+  });
+
+  test('an editor stays an editor', () => {
+    expect(sessionAccess.getSessionAccess(connection({view: false}))).toEqual({mode: 'edit'});
+  });
+
+  test('the signed session token carries the mode and no callback address', async () => {
+    const token = await docsCoServer.fillJwtByConnection(ctx, connection({view: true}, {sessionTimeConnect: 1}));
+    const decoded = jwt.decode(token);
+    expect(decoded.editorConfig.mode).toBe('view');
+    expect(decoded.editorConfig.ds_sessionTimeConnect).toBe(1);
+    expect(decoded.editorConfig).not.toHaveProperty('callbackUrl');
+  });
+});
+
+describe('where the callback address of a connection comes from', () => {
+  const attacker = 'https://attacker.example/collect';
+
+  test('a reconnect cannot name one', () => {
+    const data = {docid: 'd', documentCallbackUrl: attacker};
+    sessionAccess.setCallbackUrlFromToken(data, {ds_sessionTimeConnect: 1});
+    expect(data).not.toHaveProperty('documentCallbackUrl');
+    expect(data.docid).toBe('d');
+  });
+
+  test('opening a document takes it from the token', () => {
+    const data = {documentCallbackUrl: attacker};
+    sessionAccess.setCallbackUrlFromToken(data, {callbackUrl: 'https://host.example/track'});
+    expect(data.documentCallbackUrl).toBe('https://host.example/track');
+  });
+
+  test('opening a document is left to validateAuthToken when the token names none', () => {
+    const data = {documentCallbackUrl: 'https://host.example/track'};
+    sessionAccess.setCallbackUrlFromToken(data, {});
+    expect(data.documentCallbackUrl).toBe('https://host.example/track');
+  });
+
+  const reconnect = (user, extra = {}) => {
+    const data = {user, ...extra};
+    sessionAccess.setCallbackUrlFromToken(data, {ds_sessionTimeConnect: 1});
+    return data;
+  };
+  const wopiRow = {callback: stored([1, JSON.stringify({fileInfo: {}})], [2, wopiAuth('token-of-2')], [3, wopiAuth('token-of-3')])};
+
+  test('a reconnect gets back the one its user opened the document with', () => {
+    const data = reconnect({indexUser: 2});
+    const row = {callback: stored([1, 'https://host.example/track?u=1'], [2, 'https://host.example/track?u=2'])};
+    sessionAccess.restoreCallbackUrl(ctx, data, row);
+    expect(data.documentCallbackUrl).toBe('https://host.example/track?u=2');
+  });
+
+  test('a reconnect to a document without a stored one gets none', () => {
+    const data = reconnect({indexUser: 2}, {documentCallbackUrl: attacker});
+    sessionAccess.restoreCallbackUrl(ctx, data, null);
+    expect(data.documentCallbackUrl).toBeUndefined();
+  });
+
+  test('opening a document keeps the one from its token', () => {
+    const data = {user: {indexUser: 2}, documentCallbackUrl: 'https://host.example/new'};
+    sessionAccess.setCallbackUrlFromToken(data, {callbackUrl: 'https://host.example/new'});
+    sessionAccess.restoreCallbackUrl(ctx, data, {callback: stored([1, 'https://host.example/old'])});
+    expect(data.documentCallbackUrl).toBe('https://host.example/new');
+  });
+
+  test('a message that only claims to be a reconnect gets nothing stored', () => {
+    // sessionTimeConnect and the user index come from the client here, as in the WOPI branch
+    const own = wopiAuth('own-token');
+    const data = {sessionTimeConnect: 1, user: {indexUser: 3}, documentCallbackUrl: own};
+    sessionAccess.restoreCallbackUrl(ctx, data, wopiRow);
+    expect(data.documentCallbackUrl).toBe(own);
+  });
+
+  test('a WOPI reconnect gets back its own access token', () => {
+    const data = reconnect({indexUser: 2});
+    sessionAccess.restoreCallbackUrl(ctx, data, wopiRow);
+    expect(data.documentCallbackUrl).toBe(wopiAuth('token-of-2'));
+  });
+});
+
+describe('the callback stored for a user', () => {
+  test.each([
+    ['the entry of the user', stored([1, 'https://a.example/1'], [2, 'https://a.example/2']), 1, 'https://a.example/1'],
+    ['the last address when the user has no entry', stored([1, 'https://a.example/1'], [2, 'https://a.example/2']), 7, 'https://a.example/2'],
+    ['the single address of the old format', 'https://a.example/old', 3, 'https://a.example/old'],
+    ['entries after an address of the old format', 'https://a.example/old' + stored([2, 'https://a.example/2']), 2, 'https://a.example/2'],
+    ['nothing for an empty column', '', 1, undefined],
+    ['nothing for a missing column', undefined, 1, undefined],
+    ['nothing for an entry that is no address', stored([1, 123]), 2, undefined]
+  ])('%s', (_name, callbacks, userIndex, expected) => {
+    expect(sessionAccess.findStoredCallbackUrl(callbacks, userIndex)).toBe(expected);
+  });
+
+  test('a WOPI user gets the own access token', () => {
+    const callbacks = stored([1, JSON.stringify({fileInfo: {}})], [2, wopiAuth('token-of-2')], [3, wopiAuth('token-of-3')]);
+    expect(sessionAccess.findStoredCallbackUrl(callbacks, 2)).toBe(wopiAuth('token-of-2'));
+  });
+
+  test('a WOPI user without an entry never gets the access token of another user', () => {
+    const callbacks = stored([1, JSON.stringify({fileInfo: {}})], [2, wopiAuth('token-of-2')]);
+    expect(sessionAccess.findStoredCallbackUrl(callbacks, 9)).toBeUndefined();
+  });
+});
+
+describe('who may start a forced save or submit a form', () => {
+  test.each([
+    ['an editor', connection({view: false}), true],
+    ['a form filler', connection({view: false}, {permissions: {edit: false, fillForms: true}}), true],
+    ['a viewer', connection({view: true}), false],
+    ['a viewer with download and print denied', connection({view: true}, {permissions: {edit: false, download: false, print: false}}), false],
+    ['a connection without a user', {docId: 'd'}, false]
+  ])('%s', (_name, conn, expected) => {
+    expect(sessionAccess.mayStartSave(ctx, conn)).toBe(expected);
+  });
+});
