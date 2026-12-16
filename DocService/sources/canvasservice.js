@@ -2124,6 +2124,16 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
           outputSfc.setUrl(url);
           outputSfc.setExtName(pathModule.extname(savePathDoc));
         } catch (e) {
+          if (tracked) {
+            // Reading the conversion result from storage failed, and the
+            // callback was not sent yet.  Retry like any infrastructure failure
+            // (receiveTask, which logs the error) instead of sending Corrupted
+            // without a URL: an integrator that accepts that callback would
+            // have the changes deleted without ever getting the file
+            // (server#74).  If the retries run out, the save is abandoned with
+            // its changes kept.
+            throw e;
+          }
           ctx.logger.error('Error commandSfcCallback:', e);
         }
         if (outputSfc.getUrl() && outputSfc.getUsers().length > 0) {
