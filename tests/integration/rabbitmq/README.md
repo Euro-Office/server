@@ -35,7 +35,7 @@ with `docker rm -fv <container-name>`. Never point these tests at a development 
 shared broker. `EO_RABBITMQ_TEST_URL` is set internally by the runner; there is no
 fallback to the application broker.
 
-The two tests cover:
+`finalSave.tests.js` covers:
 
 - A confirmed delayed final-save retry expiring into the configured dead-letter
   exchange/queue, then passing through production `handleDeadLetter` and confirmed
@@ -45,6 +45,17 @@ The two tests cover:
   reconnection. Invoking the old acknowledgement callback cannot settle the new
   delivery: another connection loss must redeliver it again. A live callback then
   settles it, verified by reconnecting and receiving a sentinel instead.
+
+`channelError.tests.js` covers a channel that the broker closes while the
+connection stays up (here a 404 from `checkQueue` and a 406 from an unknown
+delivery tag; a consumer timeout takes the same path):
+
+- The connection stays open, and a response in flight on another channel stays
+  live, is acknowledged once and is not delivered again. The closed dead-letter
+  channel is opened again and consumes again.
+- A closed response consumer is opened again on the same connection, and its
+  unacknowledged response is delivered again on it. The old callback settles
+  nothing and does not close the new channel.
 
 These tests stop at the queue boundary. SQL/Redis saved-state claims, callback and
 WOPI idempotency, cleanup, publication failure budgets and abandonment remain in
