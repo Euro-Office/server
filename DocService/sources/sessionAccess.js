@@ -65,8 +65,10 @@ function setCallbackUrlFromToken(data, editorConfig) {
 
 /**
  * Finds the callback that was stored for one user of a document.
- * Each user that opens a document adds an entry. For a WOPI document the entry
- * holds that user's access token, so only the user's own entry will do there.
+ * Each user that opens a document adds an entry, under the user's index. Only
+ * the user's own entry will do: another one holds another user's callback (for
+ * WOPI, that user's access token), and a reconnect that restores its session
+ * keeps its index, so its later saves look up this entry again.
  * @param {string} callbacksStr - callback column of the document row
  * @param {number} userIndex - index of the user
  * @returns {string|undefined} callback of the user
@@ -80,7 +82,6 @@ function findStoredCallbackUrl(callbacksStr, userIndex) {
     //old format: one address for the document
     return callbacksStr.startsWith('{') ? undefined : callbacksStr;
   }
-  let last;
   for (const entryStr of callbacksStr.substring(start + 1).split(constants.CHAR_DELIMITER)) {
     let entry;
     try {
@@ -89,12 +90,10 @@ function findStoredCallbackUrl(callbacksStr, userIndex) {
       continue;
     }
     if (entry.userIndex === userIndex) {
-      return entry.callback;
+      return 'string' === typeof entry.callback ? entry.callback : undefined;
     }
-    last = entry.callback;
   }
-  //an integrator's address is the same for every user; an access token is not
-  return 'string' === typeof last && last && !last.startsWith('{') ? last : undefined;
+  return undefined;
 }
 
 /**
