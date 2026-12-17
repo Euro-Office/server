@@ -457,18 +457,31 @@ function convertRequestXml(req, res) {
   return convertRequest(req, res, false);
 }
 
-// Fields of a token that opens a document in the editors (the editor config, WOPI file info and session fields).
-const DOCUMENT_OPENING_FIELDS = ['document', 'editorConfig', 'fileInfo'];
+// The fields builderRequest reads from the request parameters.
+const BUILDER_REQUEST_FIELDS = ['async', 'key', 'url', 'argument'];
+// The registered claims of a JWT (RFC 7519, section 4.1).
+const JWT_REGISTERED_CLAIMS = ['iss', 'sub', 'aud', 'exp', 'nbf', 'iat', 'jti'];
+// The parts of a token that getRequestParams merges into the request parameters next to its top level.
+const MERGED_TOKEN_PARTS = ['payload', 'query'];
+const TOKEN_TOP_LEVEL_FIELDS = [...BUILDER_REQUEST_FIELDS, ...JWT_REGISTERED_CLAIMS, ...MERGED_TOKEN_PARTS];
 /**
- * Whether a decoded token carries fields for opening a document, at its top level or in its payload or query.
+ * Returns the first field of a decoded token that a builder request does not use, at its top level or in the payload
+ * or query that getRequestParams merges.
  * @param {object} decoded the decoded token
- * @returns {boolean}
+ * @returns {string|undefined} the field name (with its part, e.g. "payload.name"), or undefined when all fields fit
  */
-function isDocumentOpeningToken(decoded) {
-  const parts = [decoded, decoded?.payload, decoded?.query];
-  return parts.some(
-    part => part && typeof part === 'object' && Object.keys(part).some(name => DOCUMENT_OPENING_FIELDS.includes(name) || name.startsWith('ds_'))
-  );
+function getNonBuilderField(decoded) {
+  const topLevelField = Object.keys(Object(decoded)).find(name => !TOKEN_TOP_LEVEL_FIELDS.includes(name));
+  if (undefined !== topLevelField) {
+    return topLevelField;
+  }
+  for (const part of MERGED_TOKEN_PARTS) {
+    const field = Object.keys(Object(decoded[part])).find(name => !BUILDER_REQUEST_FIELDS.includes(name));
+    if (undefined !== field) {
+      return `${part}.${field}`;
+    }
+  }
+  return undefined;
 }
 
 function builderRequest(req, res) {
@@ -499,9 +512,10 @@ function builderRequest(req, res) {
       ctx.setDocId(docId);
 
       let error = authRes.code;
-      // A token for opening a document is no builder request, also when it is signed with the request secret.
-      if (error === constants.NO_ERROR && authRes.isDecoded && isDocumentOpeningToken(authRes.decoded)) {
-        ctx.logger.warn('builderRequest refused: the token carries fields for opening a document');
+      // A token is a builder request only when all its fields are builder request fields, also when it is signed with the request secret.
+      const nonBuilderField = error === constants.NO_ERROR && authRes.isDecoded ? getNonBuilderField(authRes.decoded) : undefined;
+      if (undefined !== nonBuilderField) {
+        ctx.logger.warn('builderRequest refused: the token has the field %s, which a builder request does not use', nonBuilderField);
         error = constants.VKEY;
       }
       let urls;
