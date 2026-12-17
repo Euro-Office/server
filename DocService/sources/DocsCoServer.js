@@ -2821,6 +2821,8 @@ exports.install = function (server, app, callbackFunction) {
     const openCmd = data.openCmd;
     data.mode = 'view';
     data.coEditingMode = 'strict';
+    //a version is only viewed; its token names no callback address, and one from the client is not stored for the document
+    delete data.documentCallbackUrl;
     data.docid = decoded.key;
     openCmd.url = decoded.url;
     if (decoded.changesUrl && decoded.previous) {
