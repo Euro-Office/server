@@ -100,6 +100,14 @@ describe('where the callback address of a connection comes from', () => {
     expect(data.documentCallbackUrl).toBeUndefined();
   });
 
+  test('a reconnect is refused when only another index holds the same callback', () => {
+    // a restore keeps the index of its token, so its saves would look up index 5 again
+    const data = reconnect({indexUser: 5}, 'https://host.example/track?u=A', {sessionId: 's'});
+    const row = {callback: stored([1, 'https://host.example/track?u=B'], [2, 'https://host.example/track?u=A'])};
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, row)).toBe(false);
+    expect(data.documentCallbackUrl).toBeUndefined();
+  });
+
   test('a reconnect to a document without a stored one is refused', () => {
     const data = reconnect({indexUser: 2}, 'https://host.example/track?u=2', {documentCallbackUrl: clientUrl});
     expect(sessionAccess.restoreCallbackUrl(ctx, data, null)).toBe(false);
@@ -152,12 +160,12 @@ describe('where the callback address of a connection comes from', () => {
 describe('the callback stored for a user', () => {
   test.each([
     ['the entry of the user', stored([1, 'https://a.example/1'], [2, 'https://a.example/2']), 1, 'https://a.example/1'],
-    ['the last address when the user has no entry', stored([1, 'https://a.example/1'], [2, 'https://a.example/2']), 7, 'https://a.example/2'],
+    ['nothing when the user has no entry', stored([1, 'https://a.example/1'], [2, 'https://a.example/2']), 7, undefined],
     ['the single address of the old format', 'https://a.example/old', 3, 'https://a.example/old'],
     ['entries after an address of the old format', 'https://a.example/old' + stored([2, 'https://a.example/2']), 2, 'https://a.example/2'],
     ['nothing for an empty column', '', 1, undefined],
     ['nothing for a missing column', undefined, 1, undefined],
-    ['nothing for an entry that is no address', stored([1, 123]), 2, undefined]
+    ['nothing for an entry that is no address', stored([1, 123]), 1, undefined]
   ])('%s', (_name, callbacks, userIndex, expected) => {
     expect(sessionAccess.findStoredCallbackUrl(callbacks, userIndex)).toBe(expected);
   });
