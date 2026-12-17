@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -36,6 +51,10 @@ function EditorCommon() {
   this.data = {};
 }
 EditorCommon.prototype.connect = async function () {};
+// Nothing to cancel: the in-memory store has no connection (see the Redis store).
+EditorCommon.prototype.cancelConnect = function () {
+  return false;
+};
 EditorCommon.prototype.isConnected = function () {
   return true;
 };
@@ -94,6 +113,8 @@ EditorCommon.prototype._checkAndUnlock = function (ctx, name, docId, fencingToke
 function EditorData() {
   EditorCommon.call(this);
   this.forceSaveTimer = {};
+  this.savedClaims = {};
+  this.savedCallbackAccepted = {};
 }
 EditorData.prototype = Object.create(EditorCommon.prototype);
 EditorData.prototype.constructor = EditorData;
@@ -158,6 +179,12 @@ EditorData.prototype.removeLocks = async function (ctx, docId, locks) {
   const data = this._getDocumentData(ctx, docId);
   if (data.locks) {
     for (const lockId in locks) {
+      // As the Redis backend: a lock another user holds by now stays.
+      const stored = data.locks[lockId];
+      const expected = locks[lockId];
+      if (stored?.user != null && expected?.user != null && stored.user !== expected.user) {
+        continue;
+      }
       delete data.locks[lockId];
     }
   }
@@ -191,11 +218,69 @@ EditorData.prototype.setSaved = async function (ctx, docId, status) {
   const data = this._getDocumentData(ctx, docId);
   data.saved = status;
 };
-EditorData.prototype.getdelSaved = async function (ctx, docId) {
+// Saved-state claims and accepted callbacks are kept per tenant, document and
+// final-save operation.
+function operationKey(operationId) {
+  return operationId || '__legacy__';
+}
+function getDocumentEntries(store, ctx, docId) {
+  return store[ctx.tenant]?.[docId];
+}
+function setOperationEntry(store, ctx, docId, operationId, value) {
+  const tenantEntries = store[ctx.tenant] || (store[ctx.tenant] = {});
+  const documentEntries = tenantEntries[docId] || (tenantEntries[docId] = {});
+  documentEntries[operationKey(operationId)] = value;
+}
+// Without opt_operationId (undefined) every entry of the document goes; null
+// addresses the legacy operation.
+function deleteDocumentEntries(store, ctx, docId, opt_operationId) {
+  const tenantEntries = store[ctx.tenant];
+  const documentEntries = tenantEntries?.[docId];
+  if (!documentEntries) {
+    return;
+  }
+  if (opt_operationId !== undefined) {
+    delete documentEntries[operationKey(opt_operationId)];
+  }
+  if (opt_operationId === undefined || Object.keys(documentEntries).length === 0) {
+    delete tenantEntries[docId];
+  }
+  if (Object.keys(tenantEntries).length === 0) {
+    delete store[ctx.tenant];
+  }
+}
+EditorData.prototype.getdelSaved = async function (ctx, docId, operationId) {
+  // Saved results are claimed per operation and acknowledged explicitly.  A
+  // retry therefore sees the same value instead of consuming the result again.
   const data = this._getDocumentData(ctx, docId);
-  const res = data.saved;
+  const documentClaims = getDocumentEntries(this.savedClaims, ctx, docId);
+  if (documentClaims && Object.hasOwn(documentClaims, operationKey(operationId))) {
+    return documentClaims[operationKey(operationId)];
+  }
+  if (data.saved === null || data.saved === undefined) {
+    return null;
+  }
+  const saved = data.saved;
+  setOperationEntry(this.savedClaims, ctx, docId, operationId, saved);
   data.saved = null;
-  return res;
+  return saved;
+};
+EditorData.prototype.ackSaved = async function (ctx, docId, operationId) {
+  // Release only this operation's claim; another concurrent save may still be
+  // using a different claim for the same document.
+  deleteDocumentEntries(this.savedClaims, ctx, docId, operationId ?? null);
+  return true;
+};
+EditorData.prototype.setSavedCallbackAccepted = async function (ctx, docId, operationId, accepted) {
+  // This in-memory marker closes the same-worker redelivery gap while the
+  // durable task-row acceptance marker is being written.
+  setOperationEntry(this.savedCallbackAccepted, ctx, docId, operationId, accepted);
+};
+EditorData.prototype.getSavedCallbackAccepted = async function (ctx, docId, operationId) {
+  return getDocumentEntries(this.savedCallbackAccepted, ctx, docId)?.[operationKey(operationId)];
+};
+EditorData.prototype.clearSavedCallbackAccepted = async function (ctx, docId, operationId) {
+  deleteDocumentEntries(this.savedCallbackAccepted, ctx, docId, operationId ?? null);
 };
 EditorData.prototype.setForceSave = async function (ctx, docId, time, index, baseUrl, changeInfo, convertInfo) {
   const data = this._getDocumentData(ctx, docId);
@@ -231,15 +316,45 @@ EditorData.prototype.removeForceSave = async function (ctx, docId) {
   data.forceSave = undefined;
 };
 
-EditorData.prototype.cleanDocumentOnExit = async function (ctx, docId) {
+EditorData.prototype.cleanDocumentOnExit = async function (ctx, docId, savedClaimId, cleanupOptions) {
+  const preserveSavedClaim = cleanupOptions?.preserveSavedClaim === true;
   const tenantData = this.data[ctx.tenant];
   if (tenantData) {
+    const prevData = tenantData[docId];
     delete tenantData[docId];
+    // Final-viewer cleanup can run while a final save for the last editor is
+    // still in flight (viewers do not block the save), so keep what that save
+    // still reads:
+    // - data.saved (set only for a corrupted save): wiping it would make the
+    //   later getdelSaved return null, so the corrupted save would be reported
+    //   as a success and its changes deleted;
+    // - data.forceSave: the final save reads it for lastsave/notmodified, and a
+    //   form/internal force-save in flight dereferences it in setForceSave.
+    if (preserveSavedClaim && prevData && (prevData.saved != null || prevData.forceSave != null)) {
+      const keptData = this._getDocumentData(ctx, docId);
+      if (prevData.saved != null) {
+        keptData.saved = prevData.saved;
+      }
+      if (prevData.forceSave != null) {
+        keptData.forceSave = prevData.forceSave;
+      }
+    }
   }
   const tenantTimer = this.forceSaveTimer[ctx.tenant];
   if (tenantTimer) {
     delete tenantTimer[docId];
   }
+  if ((savedClaimId === undefined || savedClaimId === null) && !preserveSavedClaim) {
+    // Claim-less terminal cleanup also drops claims and acceptance markers
+    // that saves left behind without completing (as the Redis backend
+    // recovers abandoned claims), so that they do not accumulate.  An owner
+    // passes its claim id and acknowledges it itself; a retry keeps the
+    // claimed value in its command and does not need the entry again. Final-viewer
+    // cleanup preserves these entries while the callback may still be active.
+    deleteDocumentEntries(this.savedClaims, ctx, docId);
+    deleteDocumentEntries(this.savedCallbackAccepted, ctx, docId);
+  }
+  return true;
 };
 
 EditorData.prototype.addForceSaveTimerNX = async function (ctx, docId, expireAt) {
@@ -278,6 +393,7 @@ function EditorStat() {
   this.stat = {};
   this.shutdown = {};
   this.license = {};
+  this.wopiPinnedHost = {};
 }
 EditorStat.prototype = Object.create(EditorCommon.prototype);
 EditorStat.prototype.constructor = EditorStat;
@@ -495,6 +611,16 @@ EditorStat.prototype.removeLicense = async function (key) {
 EditorStat.prototype.lockNotification = async function (ctx, notificationType, ttl) {
   //true NaN !== NaN
   return this._checkAndLock(ctx, notificationType, notificationType, NaN, ttl);
+};
+EditorStat.prototype.getWopiPinnedHost = async function (ctx) {
+  return this.wopiPinnedHost[ctx.tenant] ?? null;
+};
+EditorStat.prototype.setWopiPinnedHostNX = async function (ctx, origin) {
+  const created = undefined === this.wopiPinnedHost[ctx.tenant];
+  if (created) {
+    this.wopiPinnedHost[ctx.tenant] = origin;
+  }
+  return {origin: this.wopiPinnedHost[ctx.tenant], created};
 };
 EditorStat.prototype.deleteKey = async function (_key) {
   //no need

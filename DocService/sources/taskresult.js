@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -54,6 +69,7 @@ function TaskResultData() {
   this.additional = null;
 
   this.innerPasswordChange = null; //not a DB field
+  this.replaceAdditional = false; //not a DB field: overwrite `additional` instead of appending
 }
 TaskResultData.prototype.completeDefaults = function () {
   if (!this.tenant) {
@@ -187,8 +203,14 @@ function toUpdateArray(task, updateTime, isMask, values, setPassword) {
     res.push(`password=${concatParams('password', sqlParam)}`);
   }
   if (null != task.additional) {
-    const sqlParam = addSqlParam(task.additional, values);
-    res.push(`additional=${concatParams('additional', sqlParam)}`);
+    const sqlParam = addSqlParam(task.additional, values, true);
+    if (isMask) {
+      res.push(sqlBase.getAdditionalCondition(sqlParam));
+    } else {
+      // replaceAdditional rewrites the column (used to prune old entries);
+      // otherwise the value is appended.
+      res.push(task.replaceAdditional ? `additional=${sqlParam}` : `additional=${concatParams('additional', sqlParam)}`);
+    }
   }
   return res;
 }
@@ -218,10 +240,10 @@ function update(ctx, task, setPassword) {
   });
 }
 
-function updateIf(ctx, task, mask) {
+function updateIf(ctx, task, mask, optUpdateTime = true, optSetPassword = false) {
   return new Promise((resolve, reject) => {
     const values = [];
-    const commandArg = toUpdateArray(task, true, false, values, false);
+    const commandArg = toUpdateArray(task, optUpdateTime, false, values, optSetPassword);
     const commandArgMask = toUpdateArray(mask, false, true, values, false);
     commandArgMask.push('tenant=' + addSqlParam(mask.tenant, values));
     commandArgMask.push('id=' + addSqlParam(mask.key, values));
@@ -244,7 +266,15 @@ function updateIf(ctx, task, mask) {
     );
   });
 }
-function restoreInitialPassword(ctx, docId) {
+function claimIf(ctx, task, mask) {
+  // Normal updates refresh last_open_date.  A cleanup claim is not document
+  // activity, so it leaves the timestamp (and with it GC expiry) unchanged.
+  return updateIf(ctx, task, mask, false);
+}
+// opt_mask: restore only while the row still matches it (the caller's status),
+// so that a session that took the row over keeps its password.
+function restoreInitialPassword(ctx, docId, opt_mask) {
+  const write = updateTask => (opt_mask ? updateIf(ctx, updateTask, opt_mask, true, true) : update(ctx, updateTask, true));
   return select(ctx, docId).then(selectRes => {
     if (selectRes.length > 0) {
       const row = selectRes[0];
@@ -256,10 +286,10 @@ function restoreInitialPassword(ctx, docId) {
         const documentPassword = new sqlBase.DocumentPassword();
         documentPassword.fromValues(docPassword.initial);
         updateTask.password = documentPassword.toSQLInsert();
-        return update(ctx, updateTask, true);
+        return write(updateTask);
       } else if (docPassword.current) {
         updateTask.password = null;
-        return update(ctx, updateTask, true);
+        return write(updateTask);
       }
     }
   });
@@ -352,13 +382,36 @@ function remove(ctx, docId) {
     );
   });
 }
+function getMaskCondition(mask, values) {
+  const commandArgMask = toUpdateArray(mask, false, true, values, false);
+  commandArgMask.push('tenant=' + addSqlParam(mask.tenant, values));
+  commandArgMask.push('id=' + addSqlParam(mask.key, values));
+  return commandArgMask.join(' AND ');
+}
+/**
+ * Deletes the document's changes only while its task row matches `mask`.  The
+ * ownership check runs inside the DELETE, so a stale cleanup cannot delete a
+ * newer session's edits.  The task row itself is kept.
+ * @returns {Promise<object>} the result of the changes DELETE
+ */
+function deleteChangesIf(ctx, mask) {
+  const values = [];
+  const sqlWhere = getMaskCondition(mask, values);
+  return sqlBase.deleteChangesPromise(ctx, mask.key, null, {sql: sqlWhere, values});
+}
+function withCleanupOwnership(ctx, mask, action) {
+  const values = [];
+  const sql = getMaskCondition(mask, values);
+  // Storage cannot enforce the SQL mask itself. Keep the task row locked
+  // until the storage action finishes, so opens and takeovers cannot replace it.
+  // Pass the verified row to the action so it needs no second pooled connection.
+  // The action must not query SQL through another connection while holding this lock.
+  return sqlBase.withTaskResultLock(ctx, mask.key, {sql, values}, action);
+}
 function removeIf(ctx, mask) {
+  const values = [];
+  const sqlWhere = getMaskCondition(mask, values);
   return new Promise((resolve, reject) => {
-    const values = [];
-    const commandArgMask = toUpdateArray(mask, false, true, values, false);
-    commandArgMask.push('tenant=' + addSqlParam(mask.tenant, values));
-    commandArgMask.push('id=' + addSqlParam(mask.key, values));
-    const sqlWhere = commandArgMask.join(' AND ');
     const sqlCommand = `DELETE FROM ${cfgTableResult} WHERE ${sqlWhere};`;
     sqlBase.sqlQuery(
       ctx,
@@ -383,8 +436,11 @@ exports.select = select;
 exports.selectWithCache = selectWithCache;
 exports.update = update;
 exports.updateIf = updateIf;
+exports.claimIf = claimIf;
 exports.restoreInitialPassword = restoreInitialPassword;
 exports.addRandomKeyTask = addRandomKeyTask;
 exports.remove = remove;
 exports.removeIf = removeIf;
+exports.deleteChangesIf = deleteChangesIf;
+exports.withCleanupOwnership = withCleanupOwnership;
 exports.getExpired = sqlBase.getExpired;

@@ -12,15 +12,27 @@
  * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
  * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
  *
+ * You can contact Ascensio System SIA at 20A-6 Ernesta Birznieka-Upish
+ * street, Riga, Latvia, EU, LV-1050.
+ *
  * The  interactive user interfaces in modified source and object code versions
  * of the Program must display Appropriate Legal Notices, as required under
  * Section 5 of the GNU AGPL version 3.
+ *
+ * Pursuant to Section 7(b) of the License you must retain the original Product
+ * logo when distributing the program. Pursuant to Section 7(e) we decline to
+ * grant you any rights under trademark law for use of our trademarks.
  *
  * All the Product's GUI elements, including illustrations and icon sets, as
  * well as technical writing content are licensed under the terms of the
  * Creative Commons Attribution-ShareAlike 4.0 International. See the License
  * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
  *
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -169,7 +181,7 @@ async function executeQuery(ctx, sqlCommand, values = [], noModifyRes = false, n
     return output;
   } catch (error) {
     if (!noLog) {
-      ctx.logger.error(`sqlQuery() error while executing query: ${sqlCommand}\n${error.stack}`);
+      ctx.logger.error('sqlQuery() error while executing query: %s', sqlCommand, error);
     }
 
     throw error;
@@ -180,7 +192,7 @@ async function executeQuery(ctx, sqlCommand, values = [], noModifyRes = false, n
         await connection.close();
       } catch (error) {
         if (!noLog) {
-          ctx.logger.error(`connection.close() error while executing query: ${sqlCommand}\n${error.stack}`);
+          ctx.logger.error('connection.close() error while executing query: %s', sqlCommand, error);
         }
       }
     }
@@ -225,7 +237,7 @@ async function executeBunch(ctx, sqlCommand, values = [], options, noLog = false
     return {affectedRows: result?.rowsAffected ?? 0};
   } catch (error) {
     if (!noLog) {
-      ctx.logger.error(`executeBunch() error while executing query: ${sqlCommand}\n${error.stack}`);
+      ctx.logger.error('executeBunch() error while executing query: %s', sqlCommand, error);
     }
 
     throw error;
@@ -235,11 +247,87 @@ async function executeBunch(ctx, sqlCommand, values = [], options, noLog = false
         await connection.close();
       } catch (error) {
         if (!noLog) {
-          ctx.logger.error(`connection.close() error while executing batched query: ${sqlCommand}\n${error.stack}`);
+          ctx.logger.error('connection.close() error while executing batched query: %s', sqlCommand, error);
         }
       }
     }
   }
+}
+
+async function withLockedTaskRow(ctx, docId, action) {
+  let connection;
+  let dropConnection = false;
+  let operationError;
+  let result = false;
+  try {
+    if (!pool) {
+      pool = await oracledb.createPool(configuration);
+    }
+    connection = await pool.getConnection();
+    // Hold task_result before revalidating ownership or touching changes/storage.
+    // Oracle cannot use FOR UPDATE in the DELETE's ownership subquery.
+    const locked = await connection.execute(`SELECT 1 FROM ${cfgTableResult} WHERE tenant=:0 AND id=:1 FOR UPDATE`, [ctx.tenant, docId], {
+      autoCommit: false
+    });
+    if (locked.rows.length > 0) {
+      result = await action(connection);
+    }
+    await connection.commit();
+  } catch (error) {
+    operationError = error;
+    ctx.logger.error('withLockedTaskRow() error:', error);
+    if (connection) {
+      try {
+        await connection.rollback();
+      } catch (rollbackError) {
+        dropConnection = true;
+        ctx.logger.error('withLockedTaskRow() rollback error:', rollbackError);
+      }
+    }
+  } finally {
+    if (connection) {
+      try {
+        await connection.close({drop: dropConnection});
+      } catch (error) {
+        ctx.logger.error('withLockedTaskRow() connection.close() error:', error);
+        try {
+          await connection.close({drop: true});
+        } catch (dropError) {
+          ctx.logger.error('withLockedTaskRow() connection drop error:', dropError);
+          if (!operationError) {
+            operationError = error;
+          }
+        }
+      }
+    }
+  }
+  if (operationError) {
+    throw operationError;
+  }
+  return result;
+}
+
+async function deleteChangesIf(ctx, docId, sqlCommand, values) {
+  const result = await withLockedTaskRow(ctx, docId, async connection => {
+    // Recheck after acquiring the lock: ownership may have changed while waiting.
+    const deleted = await connection.execute(sqlCommand.replace(/;/g, ''), values, {autoCommit: false});
+    return {affectedRows: deleted.rowsAffected};
+  });
+  return result || {affectedRows: 0};
+}
+
+function withTaskResultLock(ctx, docId, condition, action) {
+  return withLockedTaskRow(ctx, docId, async connection => {
+    const result = await connection.execute(`SELECT * FROM ${cfgTableResult} WHERE ${condition.sql}`, condition.values, {
+      autoCommit: false,
+      outFormat: oracledb.OUT_FORMAT_OBJECT
+    });
+    if (result.rows.length === 0) {
+      return false;
+    }
+    await action(columnsToLowercase(result.rows, result.metaData)[0]);
+    return true;
+  });
 }
 
 function closePool() {
@@ -251,8 +339,11 @@ function healthCheck(ctx) {
   return executeQuery(ctx, 'SELECT 1 FROM DUAL');
 }
 
-function addSqlParameter(parameter, accumulatedArray) {
-  const currentIndex = accumulatedArray.push(parameter) - 1;
+function addSqlParameter(parameter, accumulatedArray, opt_largeText = false) {
+  // Marker snapshots can exceed Oracle's VARCHAR bind limit. Bind additional
+  // as NCLOB for both writes and ownership comparisons.
+  const value = opt_largeText ? {val: parameter, type: oracledb.DB_TYPE_NCLOB} : parameter;
+  const currentIndex = accumulatedArray.push(value) - 1;
   return `:${currentIndex}`;
 }
 
@@ -495,8 +586,14 @@ function getNotEmptyCondition(fieldName) {
   return `${fieldName} IS NOT NULL`;
 }
 
+function getAdditionalCondition(parameter) {
+  return `DBMS_LOB.COMPARE(additional, ${parameter})=0`;
+}
+
 module.exports = {
   sqlQuery,
+  deleteChangesIf,
+  withTaskResultLock,
   closePool,
   healthCheck,
   addSqlParameter,
@@ -507,5 +604,6 @@ module.exports = {
   getExpired,
   upsert,
   insertChanges,
-  getNotEmptyCondition
+  getNotEmptyCondition,
+  getAdditionalCondition
 };

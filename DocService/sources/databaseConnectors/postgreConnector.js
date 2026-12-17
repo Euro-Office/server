@@ -12,15 +12,27 @@
  * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
  * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
  *
+ * You can contact Ascensio System SIA at 20A-6 Ernesta Birznieka-Upish
+ * street, Riga, Latvia, EU, LV-1050.
+ *
  * The  interactive user interfaces in modified source and object code versions
  * of the Program must display Appropriate Legal Notices, as required under
  * Section 5 of the GNU AGPL version 3.
+ *
+ * Pursuant to Section 7(b) of the License you must retain the original Product
+ * logo when distributing the program. Pursuant to Section 7(e) we decline to
+ * grant you any rights under trademark law for use of our trademarks.
  *
  * All the Product's GUI elements, including illustrations and icon sets, as
  * well as technical writing content are licensed under the terms of the
  * Creative Commons Attribution-ShareAlike 4.0 International. See the License
  * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
  *
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -52,7 +64,7 @@ config.util.extendDeep(connectionConfig, pgPoolExtraOptions);
 const pool = new pg.Pool(connectionConfig);
 //listen "error" event otherwise - unhandled exception(https://github.com/brianc/node-postgres/issues/2764#issuecomment-1163475426)
 pool.on('error', (err, _client) => {
-  operationContext.global.logger.error(`postgresql pool error %s`, err.stack);
+  operationContext.global.logger.error(`postgresql pool error`, err);
 });
 //todo datetime timezone
 pg.defaults.parseInputDatesAsUTC = true;
@@ -74,7 +86,7 @@ function sqlQuery(ctx, sqlCommand, callbackFunction, opt_noModifyRes, opt_noLog,
     } catch (err) {
       error = err;
       if (!opt_noLog) {
-        ctx.logger.warn('sqlQuery error sqlCommand: %s: %s', sqlCommand.slice(0, 50), err.stack);
+        ctx.logger.warn('sqlQuery error sqlCommand: %s:', sqlCommand.slice(0, 50), err);
       }
     } finally {
       if (callbackFunction) {
@@ -94,6 +106,34 @@ function sqlQuery(ctx, sqlCommand, callbackFunction, opt_noModifyRes, opt_noLog,
 
 function closePool() {
   pool.end();
+}
+
+async function withTaskResultLock(ctx, docId, condition, action) {
+  const client = await pool.connect();
+  let discard;
+  try {
+    await client.query('BEGIN');
+    const locked = await client.query(`SELECT 1 FROM ${cfgTableResult} WHERE tenant=$1 AND id=$2 FOR UPDATE`, [ctx.tenant, docId]);
+    let owned = false;
+    if (locked.rowCount > 0) {
+      const result = await client.query(`SELECT * FROM ${cfgTableResult} WHERE ${condition.sql}`, condition.values);
+      owned = result.rowCount > 0;
+      if (owned) {
+        await action(result.rows[0]);
+      }
+    }
+    await client.query('COMMIT');
+    return owned;
+  } catch (error) {
+    try {
+      await client.query('ROLLBACK');
+    } catch (rollbackError) {
+      discard = rollbackError;
+    }
+    throw error;
+  } finally {
+    client.release(discard);
+  }
 }
 
 function addSqlParameter(val, values) {
@@ -250,11 +290,19 @@ function insertChanges(ctx, tableChanges, startIndex, objChanges, docId, index, 
   );
 }
 
+// See baseConnector getOwnershipCheckFallback: a READ COMMITTED snapshot does
+// not see a concurrent UPDATE of the row, FOR SHARE waits for it and rechecks.
+function getOwnershipCheck(table, where) {
+  return `SELECT 1 FROM ${table} WHERE ${where} FOR SHARE`;
+}
+
 module.exports = {
   sqlQuery,
   closePool,
   addSqlParameter,
   concatParams,
   upsert,
-  insertChanges
+  insertChanges,
+  getOwnershipCheck,
+  withTaskResultLock
 };

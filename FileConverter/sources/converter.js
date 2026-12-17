@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -42,6 +57,7 @@ const utils = require('./../../Common/sources/utils');
 const constants = require('./../../Common/sources/constants');
 const baseConnector = require('../../DocService/sources/databaseConnectors/baseConnector');
 const wopiUtils = require('./../../DocService/sources/wopiUtils');
+const wopiEgress = require('./../../DocService/sources/wopiEgress');
 const taskResult = require('./../../DocService/sources/taskresult');
 const statsDClient = require('./../../Common/sources/statsdclient');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
@@ -51,6 +67,7 @@ const tenantManager = require('./../../Common/sources/tenantManager');
 const {detectCertType} = require('./signing/pdfSigningCore');
 const {signPdfFile: signPdfFileKms} = require('./signing/pdfAwsKmsSigner');
 const {signPdfFile: signPdfFileCsc} = require('./signing/pdfCscSigner');
+const {getChildEnv} = require('./childEnv');
 
 const cfgMaxDownloadBytes = config.get('FileConverter.converter.maxDownloadBytes');
 const cfgDownloadTimeout = config.get('FileConverter.converter.downloadTimeout');
@@ -500,7 +517,7 @@ function replaceEmptyFile(ctx, fileFrom, ext, _lcid) {
     }
   }
 }
-function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_headers) {
+function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_headers, opt_wopi) {
   const tenMaxDownloadBytes = ctx.getCfg('FileConverter.converter.maxDownloadBytes', cfgMaxDownloadBytes);
   const tenDownloadTimeout = ctx.getCfg('FileConverter.converter.downloadTimeout', cfgDownloadTimeout);
   const tenDownloadAttemptMaxCount = ctx.getCfg('FileConverter.converter.downloadAttemptMaxCount', cfgDownloadAttemptMaxCount);
@@ -510,31 +527,49 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
   let sha256 = null;
   let downloadAttemptCount = 0;
   const urlParsed = url.parse(uri);
-  const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
+  // a wopi destination is judged by the wopi egress boundary, everything else keeps the plain host filter
+  const filterStatus = opt_wopi ? 0 : yield* utils.checkHostFilter(ctx, urlParsed.hostname);
   if (0 == filterStatus) {
     while (constants.NO_ERROR !== res && downloadAttemptCount++ < tenDownloadAttemptMaxCount) {
       try {
         let authorization;
         if (utils.canIncludeOutboxAuthorization(ctx, uri) && withAuthorization) {
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-          authorization = utils.fillJwtForRequest(ctx, {url: uri}, secret, false);
+          authorization = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_DOWNLOAD, {url: uri}, secret, false);
         }
-        const getRes = yield utils.downloadUrlPromise(ctx, uri, tenDownloadTimeout, tenMaxDownloadBytes, authorization, isInJwtToken, opt_headers);
+        const downloadOptions = {
+          timeout: tenDownloadTimeout,
+          limit: tenMaxDownloadBytes,
+          authorization,
+          isInJwtToken,
+          headers: opt_headers
+        };
+        const getRes = yield opt_wopi
+          ? wopiEgress.download(ctx, uri, {...downloadOptions, ...opt_wopi})
+          : utils.downloadUrlPromise(ctx, uri, downloadOptions);
         data = getRes.body;
         sha256 = getRes.sha256;
         res = constants.NO_ERROR;
       } catch (err) {
         res = constants.CONVERT_DOWNLOAD;
-        ctx.logger.error('error downloadFile:url=%s;attempt=%d;code:%s;connect:%s %s', uri, downloadAttemptCount, err.code, err.connect, err.stack);
-        //not continue attempts if timeout
-        if (err.code === 'ETIMEDOUT' || err.code === 'ESOCKETTIMEDOUT') {
-          break;
-        } else if (err.code === 'EMSGSIZE') {
+        //not continue attempts if timeout or too large
+        const isRetryable = !['ETIMEDOUT', 'ESOCKETTIMEDOUT', 'EMSGSIZE'].includes(err.code);
+        const isLastAttempt = !isRetryable || downloadAttemptCount >= tenDownloadAttemptMaxCount;
+        ctx.logger[isLastAttempt ? 'error' : 'warn'](
+          'error downloadFile:url=%s;attempt=%d;code:%s;connect:%s',
+          uri,
+          downloadAttemptCount,
+          err.code,
+          err.connect,
+          err
+        );
+        if (err.code === 'EMSGSIZE') {
           res = constants.CONVERT_LIMITS;
-          break;
-        } else {
-          yield utils.sleep(tenDownloadAttemptDelay);
         }
+        if (!isRetryable) {
+          break;
+        }
+        yield utils.sleep(tenDownloadAttemptDelay);
       }
     }
     if (constants.NO_ERROR === res) {
@@ -800,7 +835,7 @@ function* streamCreateBin(ctx, changesDir, indexFile, opt_options) {
   const writeStream = yield utils.promiseCreateWriteStream(filePath, opt_options);
   writeStream.on('error', err => {
     //todo integrate error handle in main thread (probable: set flag here and check it in main thread)
-    ctx.logger.error('WriteStreamError %s', err.stack);
+    ctx.logger.error('WriteStreamError', err);
   });
   return {writeStream, filePath, isNoChangesInFile: true};
 }
@@ -932,7 +967,7 @@ function* streamCreate(ctx, changesDir, indexFile, opt_options) {
   const writeStream = yield utils.promiseCreateWriteStream(filePath, opt_options);
   writeStream.on('error', err => {
     //todo integrate error handle in main thread (probable: set flag here and check it in main thread)
-    ctx.logger.error('WriteStreamError %s', err.stack);
+    ctx.logger.error('WriteStreamError', err);
   });
   return {writeStream, filePath, isNoChangesInFile: true};
 }
@@ -1004,45 +1039,73 @@ function writeProcessOutputToLog(ctx, childRes, isDebug) {
       if (isDebug) {
         ctx.logger.debug('stdout:%s', childRes.stdout);
       } else {
-        ctx.logger.error('stdout:%s', childRes.stdout);
+        ctx.logger.warn('stdout:%s', childRes.stdout);
       }
     }
     if (undefined !== childRes.stderr) {
       if (isDebug) {
         ctx.logger.debug('stderr:%s', childRes.stderr);
       } else {
-        ctx.logger.error('stderr:%s', childRes.stderr);
+        ctx.logger.warn('stderr:%s', childRes.stderr);
       }
     }
   }
 }
-function* postProcess(ctx, cmd, dataConvert, tempDirs, childRes, error, isTimeout) {
-  let exitCode = 0;
-  let exitSignal = null;
-  if (childRes) {
-    exitCode = childRes.status;
-    exitSignal = childRes.signal;
-  }
+function getProcessError(childRes, isTimeout) {
+  const exitCode = childRes.status;
   //CONVERT_CELLLIMITS is not an error, but an indicator that data was lost during opening (can be displayed as an error)
-  if ((0 !== exitCode && constants.CONVERT_CELLLIMITS !== -exitCode) || null !== exitSignal) {
-    if (-1 !== exitCodesReturn.indexOf(-exitCode)) {
-      error = -exitCode;
-    } else if (isTimeout) {
-      error = constants.CONVERT_TIMEOUT;
-    } else {
-      error = constants.CONVERT;
-    }
-    if (-1 !== exitCodesMinorError.indexOf(error)) {
-      writeProcessOutputToLog(ctx, childRes, true);
-      ctx.logger.debug('ExitCode (code=%d;signal=%s;error:%d)', exitCode, exitSignal, error);
-    } else {
-      writeProcessOutputToLog(ctx, childRes, false);
-      ctx.logger.error('ExitCode (code=%d;signal=%s;error:%d)', exitCode, exitSignal, error);
-      yield* processUploadToStorageErrorFile(ctx, dataConvert, tempDirs, childRes, exitCode, exitSignal, error);
-    }
-  } else {
+  if ((0 === exitCode || constants.CONVERT_CELLLIMITS === -exitCode) && null === childRes.signal) {
+    return constants.NO_ERROR;
+  }
+  if (-1 !== exitCodesReturn.indexOf(-exitCode)) {
+    return -exitCode;
+  }
+  return isTimeout ? constants.CONVERT_TIMEOUT : constants.CONVERT;
+}
+/**
+ * Logs the result of one x2t or docbuilder run. Major failures are logged as errors with a REPORT context for error reporters.
+ */
+function logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, isRetry) {
+  const error = getProcessError(childRes, isTimeout);
+  const {status, signal, code} = childRes;
+  if (constants.NO_ERROR === error || -1 !== exitCodesMinorError.indexOf(error)) {
     writeProcessOutputToLog(ctx, childRes, true);
-    ctx.logger.debug('ExitCode (code=%d;signal=%s;error:%d)', exitCode, exitSignal, error);
+    ctx.logger.debug('ExitCode (code=%s;signal=%s;error:%d)', status, signal, error);
+    return;
+  }
+  writeProcessOutputToLog(ctx, childRes, false);
+  const binary = builderParams ? 'docbuilder' : 'x2t';
+  //set for errors from spawning itself (ENOENT, EACCES, EAGAIN), not for exits
+  const spawnError = typeof code === 'string' ? code : null;
+  const formatFrom = formatChecker.getFormatFromString(path.extname(dataConvert.fileFrom || '').substring(1));
+  ctx.logger.addContext('REPORT', {
+    tags: {
+      'converter.binary': binary,
+      'converter.exitCode': status,
+      'converter.signal': signal,
+      'converter.error': error,
+      'converter.spawnError': spawnError,
+      'converter.formatFrom': formatChecker.getStringFromFormat(formatFrom),
+      'converter.formatTo': formatChecker.getStringFromFormat(dataConvert.formatTo),
+      'converter.retry': isRetry ? 'ooxml' : null
+    },
+    fingerprint: [`binary:${binary}`, `exitCode:${status}`, `signal:${signal}`, `error:${error}`, `spawnError:${spawnError}`]
+  });
+  try {
+    ctx.logger.error('ExitCode (code=%s;signal=%s;error:%d)', status, signal, error);
+  } finally {
+    ctx.logger.removeContext('REPORT');
+  }
+}
+function* postProcess(ctx, cmd, dataConvert, tempDirs, childRes, error, isTimeout) {
+  if (childRes) {
+    const processError = getProcessError(childRes, isTimeout);
+    if (constants.NO_ERROR !== processError) {
+      error = processError;
+      if (-1 === exitCodesMinorError.indexOf(error)) {
+        yield* processUploadToStorageErrorFile(ctx, dataConvert, tempDirs, childRes, childRes.status, childRes.signal, error);
+      }
+    }
   }
   let existFile = false;
   try {
@@ -1086,7 +1149,7 @@ function* postProcess(ctx, cmd, dataConvert, tempDirs, childRes, error, isTimeou
         yield performCloudSigning(ctx, dataConvert.fileTo, dataConvert._cloudSigningCertPath, signingCfg);
         ctx.logger.debug('Cloud signing complete');
       } catch (cloudErr) {
-        ctx.logger.error('Cloud signing failed: %s', cloudErr.stack);
+        ctx.logger.error('Cloud signing failed:', cloudErr);
       }
     }
     //todo clarify calcChecksum conditions
@@ -1145,7 +1208,7 @@ function* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, g
     const tenSpawnOptions = ctx.getCfg('FileConverter.converter.spawnOptions', cfgSpawnOptions);
     //copy to avoid modification of global cfgSpawnOptions
     const spawnOptions = Object.assign({}, tenSpawnOptions);
-    spawnOptions.env = Object.assign({}, process.env, spawnOptions.env);
+    spawnOptions.env = getChildEnv(process.env, spawnOptions.env);
     if (authorProps.lastModifiedBy && authorProps.modified) {
       spawnOptions.env['LAST_MODIFIED_BY'] = authorProps.lastModifiedBy;
       spawnOptions.env['MODIFIED'] = authorProps.modified;
@@ -1165,9 +1228,9 @@ function* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, g
     childRes = yield spawnAsyncPromise;
   } catch (err) {
     if (null === err.status) {
-      ctx.logger.error('error spawnAsync %s', err.stack);
+      ctx.logger.warn('error spawnAsync', err);
     } else {
-      ctx.logger.debug('error spawnAsync %s', err.stack);
+      ctx.logger.debug('error spawnAsync', err);
     }
     childRes = err;
   }
@@ -1207,16 +1270,26 @@ function* ExecuteTask(ctx, task) {
       let withAuthorization = cmd.getWithAuthorization();
       let headers;
       let fileSize;
+      let wopiResource;
       const wopiParams = cmd.getWopiParams();
       if (wopiParams) {
         withAuthorization = false;
-        isInJwtToken = true;
+        // WOPI src is untrusted, keep the private-IP filter for the download and x2t
+        isInJwtToken = false;
         const fileInfo = wopiParams.commonInfo?.fileInfo;
         fileSize = fileInfo?.Size;
-        ({url, headers} = yield wopiUtils.getWopiFileUrl(ctx, fileInfo, wopiParams.userAuth));
+        let kind;
+        let access_token;
+        ({url, headers, kind, access_token} = yield wopiUtils.getWopiFileUrl(ctx, fileInfo, wopiParams.userAuth));
+        // the converter never reads the pin store, it judges against the pin DocService put in the task
+        wopiResource = {kind, access_token, pinnedOrigin: wopiParams.pinnedOrigin ?? null};
       }
-      if (undefined === fileSize || fileSize > 0) {
-        error = yield* downloadFile(ctx, url, dataConvert.fileFrom, withAuthorization, isInJwtToken, headers);
+      if (wopiParams && !wopiUtils.isHttpScheme(url)) {
+        // reject non-http(s) WOPI destinations before any egress
+        ctx.logger.warn('wopi download blocked, unsupported scheme url=%s', url);
+        error = constants.CONVERT_PARAMS;
+      } else if (undefined === fileSize || fileSize > 0) {
+        error = yield* downloadFile(ctx, url, dataConvert.fileFrom, withAuthorization, isInJwtToken, headers, wopiResource);
       }
       if (constants.NO_ERROR === error) {
         replaceEmptyFile(ctx, dataConvert.fileFrom, format, cmd.getLCID());
@@ -1263,6 +1336,7 @@ function* ExecuteTask(ctx, task) {
   let isTimeout = false;
   if (constants.NO_ERROR === error) {
     ({childRes, isTimeout} = yield* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, getTaskTime, task, isInJwtToken));
+    logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, false);
     const canRollback =
       childRes &&
       0 !== childRes.status &&
@@ -1282,6 +1356,7 @@ function* ExecuteTask(ctx, task) {
       dataConvert.formatTo = constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML;
       dataConvert.fileTo = dataConvert.fileTo.slice(0, -extOld.length) + extNew;
       ({childRes, isTimeout} = yield* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, getTaskTime, task, isInJwtToken));
+      logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, true);
     }
     if (clientStatsD) {
       clientStatsD.timing('conv.spawnSync', new Date() - curDate);
@@ -1308,38 +1383,56 @@ function* ExecuteTask(ctx, task) {
   ctx.logger.info('End Task');
   return resData;
 }
-function ackTask(ctx, res, task, ack) {
+// The task is acknowledged only after the broker confirmed its response.  If
+// the response cannot be sent, nack gives the task back to the broker, which
+// delivers it again, so the result is not lost (the task is converted again).
+// That delivery counts against maxRedeliveredCount like any other: past it,
+// DocService gets an error response instead of a second result.
+// Without nack (ActiveMQ), the task is acknowledged anyway, as before, after
+// waiting up to CHANNEL_WAIT for a closed response channel.
+function ackTask(ctx, res, task, ack, nack) {
   return co(function* () {
+    let isSent = true;
     try {
       if (!res) {
         res = createErrorResponse(ctx, task);
       }
       if (res) {
-        yield queue.addResponse(res);
-        ctx.logger.info('ackTask addResponse');
+        try {
+          yield queue.addResponse(res, true, true);
+          ctx.logger.info('ackTask addResponse');
+        } catch (err) {
+          isSent = false;
+          ctx.logger.error('ackTask addResponse', err);
+        }
       }
     } catch (err) {
-      ctx.logger.error('ackTask %s', err.stack);
+      ctx.logger.error('ackTask', err);
     } finally {
-      ack();
-      ctx.logger.info('ackTask ack');
+      if (!isSent && nack) {
+        nack();
+        ctx.logger.warn('ackTask nack: the response was not sent, the task goes back to the queue');
+      } else {
+        ack();
+        ctx.logger.info('ackTask ack');
+      }
     }
   });
 }
-function receiveTaskSetTimeout(ctx, task, ack, outParams) {
+function receiveTaskSetTimeout(ctx, task, ack, nack, outParams) {
   //add DownloadTimeout to upload results
   const delay = task.getVisibilityTimeout() * 1000 + ms(cfgDownloadTimeout.wholeCycle);
   return setTimeout(() => {
     return co(function* () {
       outParams.isAck = true;
       ctx.logger.error('receiveTask timeout %d', delay);
-      yield ackTask(ctx, null, task, ack);
+      yield ackTask(ctx, null, task, ack, nack);
       yield queue.closeOrWait();
       process.exit(1);
     });
   }, delay);
 }
-function receiveTask(data, ack) {
+function receiveTask(data, ack, nack) {
   return co(function* () {
     let res = null;
     let task = null;
@@ -1351,15 +1444,15 @@ function receiveTask(data, ack) {
       if (task) {
         ctx.initFromTaskQueueData(task);
         yield ctx.initTenantCache();
-        timeoutId = receiveTaskSetTimeout(ctx, task, ack, outParams);
+        timeoutId = receiveTaskSetTimeout(ctx, task, ack, nack, outParams);
         res = yield* ExecuteTask(ctx, task);
       }
     } catch (err) {
-      ctx.logger.error('receiveTask %s', err.stack);
+      ctx.logger.error('receiveTask', err);
     } finally {
       clearTimeout(timeoutId);
       if (!outParams.isAck) {
-        yield ackTask(ctx, res, task, ack);
+        yield ackTask(ctx, res, task, ack, nack);
       }
     }
   });
@@ -1390,8 +1483,11 @@ function run() {
   queue.on('task', receiveTask);
   queue.init(true, true, true, false, false, false, err => {
     if (null != err) {
-      operationContext.global.logger.error('createTaskQueue error: %s', err.stack);
+      operationContext.global.logger.error('createTaskQueue error:', err);
     }
   });
 }
 exports.run = run;
+exports.ExecuteTask = ExecuteTask;
+//for tests
+exports.spawnProcess = spawnProcess;

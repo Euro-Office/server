@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -109,6 +124,15 @@ function InputCommand(data, copyExplicit) {
       this['builderParams'] = data['builderParams'];
       this['userconnectiondocid'] = data['userconnectiondocid'];
       this['originformat'] = data['originformat'];
+      this['callbackAccepted'] = data['callbackAccepted'];
+      this['callbackDeclined'] = data['callbackDeclined'];
+      this['callbackAttempt'] = data['callbackAttempt'];
+      this['sfcStatusInfo'] = data['sfcStatusInfo'];
+      this['closeStatusSent'] = data['closeStatusSent'];
+      this['updateVersionPending'] = data['updateVersionPending'];
+      this['updateVersionOwner'] = data['updateVersionOwner'];
+      this['savedState'] = data['savedState'];
+      this['openFromForgotten'] = data['openFromForgotten'];
     }
   } else {
     this['c'] = undefined; //string command
@@ -456,6 +480,67 @@ InputCommand.prototype = {
   },
   setAttempt(data) {
     this['attempt'] = data;
+  },
+  getCallbackAccepted() {
+    return this['callbackAccepted'];
+  },
+  setCallbackAccepted(data) {
+    this['callbackAccepted'] = data;
+  },
+  getCallbackDeclined() {
+    return this['callbackDeclined'];
+  },
+  setCallbackDeclined(data) {
+    this['callbackDeclined'] = data;
+  },
+  // HTTP callback attempts only; `attempt` counts every final-save retry.
+  getCallbackAttempt() {
+    return this['callbackAttempt'];
+  },
+  setCallbackAttempt(data) {
+    this['callbackAttempt'] = data;
+  },
+  // status_info this final save last wrote with UpdateVersion; a retry takes
+  // over only a row that still carries it.
+  getSfcStatusInfo() {
+    return this['sfcStatusInfo'];
+  },
+  setSfcStatusInfo(data) {
+    this['sfcStatusInfo'] = data;
+  },
+  // The "closed without changes" status was sent; retries skip it.
+  getCloseStatusSent() {
+    return this['closeStatusSent'];
+  },
+  setCloseStatusSent(data) {
+    this['closeStatusSent'] = data;
+  },
+  // The save is done except for its updateVersion event (the success value to
+  // publish); a retry only publishes it.
+  getUpdateVersionPending() {
+    return this['updateVersionPending'];
+  },
+  setUpdateVersionPending(data) {
+    this['updateVersionPending'] = data;
+  },
+  // Opaque ownership snapshot for a completion notification retry.
+  getUpdateVersionOwner() {
+    return this['updateVersionOwner'];
+  },
+  setUpdateVersionOwner(data) {
+    this['updateVersionOwner'] = data;
+  },
+  getSavedState() {
+    return this['savedState'];
+  },
+  setSavedState(data) {
+    this['savedState'] = data;
+  },
+  getOpenFromForgotten() {
+    return this['openFromForgotten'];
+  },
+  setOpenFromForgotten(data) {
+    this['openFromForgotten'] = data;
   },
   getWithAuthorization() {
     return this['withAuthorization'];
@@ -1214,6 +1299,21 @@ const FileStatus = {
   UpdateVersion: 8,
   NeedPassword: 9
 };
+// A final save that is still pending (its callback accepted, or its
+// forgotten-file cleanup claimed) keeps the task row at UpdateVersion with a
+// status_info of FINAL_SAVE_PENDING_STATUS_INFO or more instead of a minute.
+// Versions that do not know these values read them as a minute far in the
+// future, so during a rolling upgrade they keep such a row view-only instead
+// of taking it over.  All values fit a signed 32-bit status_info column.
+const FINAL_SAVE_PENDING_STATUS_INFO = 2000000000;
+// An open (or a final save giving up) taking over an abandoned save's row
+// holds it with this value while it decides how to continue.
+const FINAL_SAVE_TAKEOVER_STATUS_INFO = FINAL_SAVE_PENDING_STATUS_INFO;
+const CALLBACK_ACCEPTED_STATUS_INFO = FINAL_SAVE_PENDING_STATUS_INFO + 1;
+const CALLBACK_ACCEPTED_FORGOTTEN_STATUS_INFO = FINAL_SAVE_PENDING_STATUS_INFO + 2;
+function isFinalSavePendingStatusInfo(statusInfo) {
+  return statusInfo >= FINAL_SAVE_PENDING_STATUS_INFO;
+}
 
 const buildVersion = '4.1.2';
 const buildNumber = 37;
@@ -1241,5 +1341,10 @@ exports.c_oAscSecretType = c_oAscSecretType;
 exports.c_oAscQueueType = c_oAscQueueType;
 exports.c_oAscUnlockRes = c_oAscUnlockRes;
 exports.FileStatus = FileStatus;
+exports.FINAL_SAVE_PENDING_STATUS_INFO = FINAL_SAVE_PENDING_STATUS_INFO;
+exports.isFinalSavePendingStatusInfo = isFinalSavePendingStatusInfo;
+exports.FINAL_SAVE_TAKEOVER_STATUS_INFO = FINAL_SAVE_TAKEOVER_STATUS_INFO;
+exports.CALLBACK_ACCEPTED_STATUS_INFO = CALLBACK_ACCEPTED_STATUS_INFO;
+exports.CALLBACK_ACCEPTED_FORGOTTEN_STATUS_INFO = CALLBACK_ACCEPTED_FORGOTTEN_STATUS_INFO;
 exports.buildVersion = buildVersion;
 exports.buildNumber = buildNumber;

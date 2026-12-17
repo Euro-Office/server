@@ -12,15 +12,27 @@
  * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
  * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
  *
+ * You can contact Ascensio System SIA at 20A-6 Ernesta Birznieka-Upish
+ * street, Riga, Latvia, EU, LV-1050.
+ *
  * The  interactive user interfaces in modified source and object code versions
  * of the Program must display Appropriate Legal Notices, as required under
  * Section 5 of the GNU AGPL version 3.
+ *
+ * Pursuant to Section 7(b) of the License you must retain the original Product
+ * logo when distributing the program. Pursuant to Section 7(e) we decline to
+ * grant you any rights under trademark law for use of our trademarks.
  *
  * All the Product's GUI elements, including illustrations and icon sets, as
  * well as technical writing content are licensed under the terms of the
  * Creative Commons Attribution-ShareAlike 4.0 International. See the License
  * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
  *
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -335,6 +347,58 @@ async function insertChangesAsync(ctx, tableChanges, startIndex, objChanges, doc
   return result;
 }
 
+// See baseConnector getOwnershipCheckFallback: a READ COMMITTED read releases
+// its lock at once and, with READ_COMMITTED_SNAPSHOT, takes none.
+// REPEATABLEREAD holds it until the deletion commits.
+function getOwnershipCheck(table, where) {
+  return `SELECT 1 FROM ${table} WITH (REPEATABLEREAD) WHERE ${where}`;
+}
+
+function getAdditionalCondition(parameter) {
+  return `additional COLLATE Latin1_General_100_BIN2=${parameter}`;
+}
+
+async function withTaskResultLock(ctx, docId, condition, action) {
+  const pool = await sql.connect(configuration);
+  const transaction = new sql.Transaction(pool);
+  let begun = false;
+  const query = (command, values) => {
+    const request = new sql.Request(transaction);
+    const placeholders = convertPlaceholdersValues(values);
+    for (const [name, value] of Object.entries(placeholders)) {
+      request.input(name, dataType(value), value);
+    }
+    return request.query(command);
+  };
+  try {
+    await transaction.begin(sql.ISOLATION_LEVEL.READ_COMMITTED);
+    begun = true;
+    const locked = await query(
+      `SELECT 1 FROM ${cfgTableResult} WITH (UPDLOCK, HOLDLOCK) WHERE tenant=@${placeholderPrefix}0 AND id=@${placeholderPrefix}1`,
+      [ctx.tenant, docId]
+    );
+    let owned = false;
+    if (locked.recordset.length > 0) {
+      const result = await query(`SELECT * FROM ${cfgTableResult} WHERE ${condition.sql}`, condition.values);
+      owned = result.recordset.length > 0;
+      if (owned) {
+        await action(result.recordset[0]);
+      }
+    }
+    await transaction.commit();
+    return owned;
+  } catch (error) {
+    if (begun) {
+      try {
+        await transaction.rollback();
+      } catch (rollbackError) {
+        ctx.logger.error('withTaskResultLock rollback error:', rollbackError);
+      }
+    }
+    throw error;
+  }
+}
+
 module.exports = {
   sqlQuery,
   closePool,
@@ -344,5 +408,8 @@ module.exports = {
   getDocumentsWithChanges,
   getExpired,
   upsert,
-  insertChanges
+  insertChanges,
+  getOwnershipCheck,
+  getAdditionalCondition,
+  withTaskResultLock
 };

@@ -7,10 +7,10 @@
 #### BASE ####
 FROM ubuntu:24.04 AS web-base
     RUN apt-get update && \
-        apt-get install -y ca-certificates curl gnupg openjdk-21-jdk wget zip brotli bzip2 && \
-        curl -fsSL https://deb.nodesource.com/setup_20.x | bash - && \
+        apt-get install -y ca-certificates curl gnupg wget zip brotli bzip2 && \
+        curl -fsSL https://deb.nodesource.com/setup_26.x | bash - && \
         apt-get install -y nodejs && \
-        npm install -g @yao-pkg/pkg grunt-cli && \
+        npm install -g @yao-pkg/pkg@6.24.0 grunt-cli && \
         rm -rf /var/lib/apt/lists/*
 
 #### SERVER ####
@@ -26,23 +26,23 @@ FROM web-base AS server
 
     ENV PRODUCT_VERSION=${PRODUCT_VERSION}
 
-    COPY server/Common/package*.json /server/Common/
-    RUN --mount=type=cache,target=/root/.npm cd /server/Common && npm install
+    COPY server/Common/package.json server/Common/npm-shrinkwrap.json /server/Common/
+    RUN --mount=type=cache,target=/root/.npm cd /server/Common && npm ci
 
-    COPY server/DocService/package*.json /server/DocService/
-    RUN --mount=type=cache,target=/root/.npm cd /server/DocService && npm install
+    COPY server/DocService/package.json server/DocService/npm-shrinkwrap.json /server/DocService/
+    RUN --mount=type=cache,target=/root/.npm cd /server/DocService && npm ci
 
-    COPY server/FileConverter/package*.json /server/FileConverter/
-    RUN --mount=type=cache,target=/root/.npm cd /server/FileConverter && npm install
+    COPY server/FileConverter/package.json server/FileConverter/npm-shrinkwrap.json /server/FileConverter/
+    RUN --mount=type=cache,target=/root/.npm cd /server/FileConverter && npm ci
 
-    COPY server/Metrics/package*.json /server/Metrics/
-    RUN --mount=type=cache,target=/root/.npm cd /server/Metrics && npm install
+    COPY server/Metrics/package.json server/Metrics/npm-shrinkwrap.json /server/Metrics/
+    RUN --mount=type=cache,target=/root/.npm cd /server/Metrics && npm ci
 
     COPY server/AdminPanel/server/package*.json /server/AdminPanel/server/
-    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/server && npm install
+    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/server && npm ci
 
     COPY server/AdminPanel/client/package*.json /server/AdminPanel/client/
-    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/client && npm install
+    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/client && npm ci
 
     COPY server/ /server
 
@@ -51,17 +51,25 @@ FROM web-base AS server
 
     ENV BUILD_ROOT=${BUILD_ROOT}
 
+    # Fail before pkg silently drops a module whose pkg.scripts entry matches no file.
+    RUN cd /server && npm run check:pkg-scripts
+
     RUN TARGETARCH_PKG=$(echo "$TARGETARCH" | sed 's/amd64/x64/') && \
         cd /server/Common && \
         sed "s|\(const buildVersion = \).*|\1'${PRODUCT_VERSION}';|" -i sources/commondefines.js && \
         cd /server/DocService && \
-        pkg . -t linux-"$TARGETARCH_PKG" --node-options="--max_old_space_size=4096" -o "${BUILD_ROOT}/docservice" && \
+        pkg . -t linux-"$TARGETARCH_PKG" --options max_old_space_size=4096 -o "${BUILD_ROOT}/docservice" && \
         cd /server/FileConverter && \
-        pkg . -t linux-"$TARGETARCH_PKG" --node-options="--max_old_space_size=4096" -o "${BUILD_ROOT}/fileconverter" && \
+        pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/fileconverter" && \
         cd /server/Metrics && \
-        pkg . -t linux-"$TARGETARCH_PKG" --node-options="--max_old_space_size=4096" -o "${BUILD_ROOT}/metrics" && \
+        pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/metrics" && \
         cd /server/AdminPanel/server && \
-        pkg . -t linux-"$TARGETARCH_PKG" --node-options="--max_old_space_size=4096" -o "${BUILD_ROOT}/adminpanel"
+        pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/adminpanel"
+
+    # Licence list and texts of the npm packages bundled above, from the installed packages
+    RUN node /server/3d-party-lic-report/npm-licences.js "${BUILD_ROOT}/licenses" \
+            /server/Common /server/DocService /server/FileConverter /server/Metrics \
+            /server/AdminPanel/server /server/AdminPanel/client
 
     ENV APP_NAME=${COMPANY_NAME}
 

@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -171,42 +186,66 @@ function _insertChangesCallback(ctx, startIndex, objChanges, docId, index, user,
   dbInstance.sqlQuery(ctx, sqlCommand, callback, undefined, undefined, values);
 }
 
-function deleteChangesCallback(ctx, docId, deleteIndex, callback) {
-  let sqlCommand;
-  const values = [];
+function deleteChangesCallback(ctx, docId, deleteIndex, callback, opt_taskResultCondition) {
+  const values = opt_taskResultCondition ? [...opt_taskResultCondition.values] : [];
+  const conditions = [];
+  if (opt_taskResultCondition) {
+    conditions.push(`EXISTS (${getOwnershipCheck(cfgTableResult, opt_taskResultCondition.sql)})`);
+  }
   const p1 = addSqlParameter(ctx.tenant, values);
   const p2 = addSqlParameter(docId, values);
+  conditions.push(`tenant=${p1}`, `id=${p2}`);
   if (null !== deleteIndex) {
     const sqlParam2 = addSqlParameter(deleteIndex, values);
-    sqlCommand = `DELETE FROM ${cfgTableChanges} WHERE tenant=${p1} AND id=${p2} AND change_id >= ${sqlParam2};`;
-  } else {
-    sqlCommand = `DELETE FROM ${cfgTableChanges} WHERE tenant=${p1} AND id=${p2};`;
+    conditions.push(`change_id >= ${sqlParam2}`);
   }
-  dbInstance.sqlQuery(ctx, sqlCommand, callback, undefined, undefined, values);
+  const sqlCommand = `DELETE FROM ${cfgTableChanges} WHERE ${conditions.join(' AND ')};`;
+  if (opt_taskResultCondition && dbInstance.deleteChangesIf) {
+    dbInstance.deleteChangesIf(ctx, docId, sqlCommand, values).then(
+      result => callback(null, result),
+      error => callback(error)
+    );
+  } else {
+    dbInstance.sqlQuery(ctx, sqlCommand, callback, undefined, undefined, values);
+  }
 }
 
-function deleteChangesPromise(ctx, docId, deleteIndex) {
+function deleteChangesPromise(ctx, docId, deleteIndex, opt_taskResultCondition) {
   return new Promise((resolve, reject) => {
-    deleteChangesCallback(ctx, docId, deleteIndex, (error, result) => {
-      if (error) {
-        reject(error);
-      } else {
-        resolve(result);
-      }
-    });
+    deleteChanges(
+      ctx,
+      docId,
+      deleteIndex,
+      (error, result) => {
+        if (error) {
+          reject(error);
+        } else {
+          resolve(result);
+        }
+      },
+      opt_taskResultCondition
+    );
   });
 }
 
-function deleteChanges(ctx, docId, deleteIndex) {
+function deleteChanges(ctx, docId, deleteIndex, callback, opt_taskResultCondition) {
   lockCriticalSection(docId, () => {
-    _deleteChanges(ctx, docId, deleteIndex);
+    _deleteChanges(ctx, docId, deleteIndex, callback, opt_taskResultCondition);
   });
 }
 
-function _deleteChanges(ctx, docId, deleteIndex) {
-  deleteChangesCallback(ctx, docId, deleteIndex, () => {
+function _deleteChanges(ctx, docId, deleteIndex, callback, opt_taskResultCondition) {
+  const onComplete = (error, result) => {
     unLockCriticalSection(docId);
-  });
+    if (callback) {
+      callback(error, result);
+    }
+  };
+  try {
+    deleteChangesCallback(ctx, docId, deleteIndex, onComplete, opt_taskResultCondition);
+  } catch (error) {
+    onComplete(error);
+  }
 }
 
 function getChangesIndex(ctx, docId, callback) {
@@ -439,6 +478,25 @@ function getNotEmptyConditionFallback(fieldName) {
   return `${fieldName} IS NOT NULL AND ${fieldName} != ''`;
 }
 
+/**
+ * The ownership check of a conditional change deletion: a subquery that reads
+ * the task row.  It has to lock that row until the deletion commits, so that
+ * an UPDATE of the row (a takeover's hold) waits for a deletion in flight, and
+ * a deletion that starts during such an UPDATE sees its result.  With a
+ * snapshot read both go ahead: the takeover still sees the changes that are
+ * being deleted.  MySQL and MariaDB lock the rows a DML subquery reads, so the
+ * plain subquery is enough there. Oracle's deleteChangesIf locks the task row
+ * in a separate statement within the deletion transaction. Connectors that
+ * need a locking clause in the subquery override this.
+ * @param {string} table - The task table
+ * @param {string} where - The ownership condition
+ * @returns {string} SQL subquery
+ */
+function getOwnershipCheckFallback(table, where) {
+  return `SELECT 1 FROM ${table} WHERE ${where}`;
+}
+const getOwnershipCheck = dbInstance.getOwnershipCheck || getOwnershipCheckFallback;
+
 module.exports = {
   insertChangesPromise,
   deleteChangesPromise,
@@ -456,5 +514,6 @@ module.exports = {
   ...connectorUtilities,
   ...dbInstance,
   // Use connector-specific implementation if available, otherwise use fallback
-  getNotEmptyCondition: dbInstance.getNotEmptyCondition || getNotEmptyConditionFallback
+  getNotEmptyCondition: dbInstance.getNotEmptyCondition || getNotEmptyConditionFallback,
+  getAdditionalCondition: dbInstance.getAdditionalCondition || (parameter => `additional=${parameter}`)
 };

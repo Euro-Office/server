@@ -14,8 +14,11 @@
     "providers": {},
     "version": 3,
     "timeout": "5m",
-    "allowedCorsOrigins": ["https://onlyoffice.github.io", "https://onlyoffice-plugins.github.io"],
+    "allowedCorsOrigins": [],
     "proxy": ""
+  },
+  "security": {
+    "allowLocalNetworkAccessIframes": false
   },
   "log": {
     "filePath": "",
@@ -280,6 +283,9 @@
     "modulusOld": "",
     "exponentOld": 65537,
     "privateKeyOld": "",
+    "requireIpFilterRule": true,
+    "pinFirstHost": true,
+    "sendAuthorizationHeader": false,
     "refreshLockInterval": "10m",
     "dummy": {
       "enable": false,
@@ -346,7 +352,9 @@
         "documentFormatsFile": "../../document-formats/onlyoffice-docs-formats.json",
         "downloadFileAllowExt": ["pdf", "xlsx"],
         "tokenRequiredParams": true,
-        "forceSaveUsingButtonWithoutChanges": false
+        "forceSaveUsingButtonWithoutChanges": false,
+        "docbuilderEnable": true,
+        "convertServiceEnable": true
       },
       "requestDefaults": {
         "headers": {
@@ -410,13 +418,7 @@
         "port": 6379,
         "options": {},
         "optionsCluster": {},
-        "iooptions": {
-          "lazyConnect": true
-        },
-        "iooptionsClusterNodes": [],
-        "iooptionsClusterOptions": {
-          "lazyConnect": true
-        }
+        "optionsSentinel": {}
       },
       "pubsub": {
         "maxChanges": 1000
@@ -424,6 +426,7 @@
       "expire": {
         "saveLock": 60,
         "presence": 300,
+        "shard": 300,
         "locks": 604800,
         "changeindex": 86400,
         "lockDoc": 30,
@@ -432,6 +435,7 @@
         "forcesave": 604800,
         "forcesaveLock": 5000,
         "saved": 3600,
+        "savedClaim": 86400,
         "documentsCron": "0 */2 * * * *",
         "files": 86400,
         "filesCron": "00 00 */1 * * *",
@@ -454,19 +458,21 @@
         "allowMetaIPAddress": false
       },
       "secret": {
-        "browser": {"string": "secret", "file": ""},
-        "inbox": {"string": "secret", "file": ""},
-        "outbox": {"string": "secret", "file": ""},
-        "session": {"string": "secret", "file": ""}
+        "browser": {"string": "developer-only-not-a-real-secret", "file": ""},
+        "inbox": {"string": "developer-only-not-a-real-secret", "file": ""},
+        "outbox": {"string": "developer-only-not-a-real-secret", "file": ""},
+        "session": {"string": "developer-only-not-a-real-secret", "file": ""}
       },
       "token": {
         "enable": {
-          "browser": false,
+          "browser": true,
           "request": {
-            "inbox": false,
-            "outbox": false
+            "inbox": true,
+            "outbox": true
           }
         },
+        "purposeCheck": "validate",
+        "requireOperationForUnsignedSource": true,
         "browser": {
           "secretFromInbox": true
         },
@@ -524,6 +530,7 @@
       },
       "callbackBackoffOptions": {
         "retries": 3,
+        "infraRetries": 60,
         "timeout": {
           "factor": 2,
           "minTimeout": 1000,
@@ -550,6 +557,7 @@
       "downloadAttemptMaxCount": 3,
       "downloadAttemptDelay": 1000,
       "maxprocesscount": 1,
+      "workercount": null,
       "fontDir": "null",
       "presentationThemesDir": "null",
       "x2tPath": "null",

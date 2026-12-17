@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -30,7 +45,6 @@ const path = require('path');
 const {pipeline} = require('node:stream/promises');
 const {URL} = require('url');
 const co = require('co');
-const jwt = require('jsonwebtoken');
 const config = require('config');
 const {createReadStream} = require('fs');
 const {stat, lstat, readdir} = require('fs/promises');
@@ -39,11 +53,13 @@ const mimeDB = require('mime-db');
 const xmlbuilder2 = require('xmlbuilder2');
 const utils = require('./../../Common/sources/utils');
 const constants = require('./../../Common/sources/constants');
+const jwtService = require('./jwtService');
 const commonDefines = require('./../../Common/sources/commondefines');
 const wopiUtils = require('./wopiUtils');
+const wopiEgress = require('./wopiEgress');
+const newFileTemplateUtils = require('./newFileTemplateUtils');
 const documentFormats = require('./../../Common/sources/documentFormats');
 const operationContext = require('./../../Common/sources/operationContext');
-const tenantManager = require('./../../Common/sources/tenantManager');
 const sqlBase = require('./databaseConnectors/baseConnector');
 const taskResult = require('./taskresult');
 const canvasService = require('./canvasservice');
@@ -87,6 +103,8 @@ let templatesFolderLocalesCache = null;
 let templatesFolderExtsCache = null;
 const templateFilesSizeCache = {};
 let shutdownFlag = false;
+// domain-separates this input format from future hashed derivations, not from the arbitrary keys the old formula issued
+const WOPI_DOC_ID_HASH_DOMAIN = 'wopi/doc-id/v2';
 
 //patch mimeDB
 if (!mimeDB['application/vnd.visio2013']) {
@@ -116,13 +134,14 @@ async function getTemplatesFolderExts(ctx) {
   if (templatesFolderExtsCache === null) {
     const tenNewFileTemplate = ctx.getCfg('services.CoAuthoring.server.newFileTemplate', cfgNewFileTemplate);
     const dirContent = await readdir(`${tenNewFileTemplate}/${constants.TEMPLATES_DEFAULT_LOCALE}/`, {withFileTypes: true});
+    // the seed has a null prototype, so a lookup answers for the folder contents only and never for an inherited member
     templatesFolderExtsCache = dirContent
       .filter(dirObject => dirObject.isFile())
       .reduce((result, item) => {
         const ext = path.extname(item.name).substring(1);
         result[ext] = ext;
         return result;
-      }, {});
+      }, Object.create(null));
   }
   return templatesFolderExtsCache;
 }
@@ -233,8 +252,17 @@ function discovery(req, res) {
             xmlApp.ele('action', {name: 'edit', ext: ext.edit[j], default: 'true', requires: 'locks,update', urlsrc: urlTemplateEdit}).up();
           }
           xmlApp.ele('action', {name: 'mobileEdit', ext: ext.edit[j], requires: 'locks,update', urlsrc: urlTemplateMobileEdit}).up();
-          if (templatesFolderExtsCache[ext.edit[j]]) {
-            xmlApp.ele('action', {name: 'editnew', ext: ext.edit[j], requires: 'locks,update', urlsrc: urlTemplateEdit}).up();
+          const editNewTemplateExt = newFileTemplateUtils.getNewFileTemplateExt(ext.edit[j]);
+          if (templatesFolderExtsCache[editNewTemplateExt]) {
+            xmlApp
+              .ele('action', {
+                name: 'editnew',
+                ext: ext.edit[j],
+                requires: 'locks,update',
+                newext: newFileTemplateUtils.getNewFileCreatedExt(ext.edit[j]),
+                urlsrc: urlTemplateEdit
+              })
+              .up();
           }
         }
         xmlApp.up();
@@ -289,8 +317,17 @@ function discovery(req, res) {
                 xmlApp.ele('action', {name: 'edit', ext: '', default: 'true', requires: 'locks,update', urlsrc: urlTemplateEdit}).up();
               }
               xmlApp.ele('action', {name: 'mobileEdit', ext: '', requires: 'locks,update', urlsrc: urlTemplateMobileEdit}).up();
-              if (templatesFolderExtsCache[ext.edit[j]]) {
-                xmlApp.ele('action', {name: 'editnew', ext: '', requires: 'locks,update', urlsrc: urlTemplateEdit}).up();
+              const editNewTemplateExt = newFileTemplateUtils.getNewFileTemplateExt(ext.edit[j]);
+              if (templatesFolderExtsCache[editNewTemplateExt]) {
+                xmlApp
+                  .ele('action', {
+                    name: 'editnew',
+                    ext: '',
+                    requires: 'locks,update',
+                    newext: newFileTemplateUtils.getNewFileCreatedExt(ext.edit[j]),
+                    urlsrc: urlTemplateEdit
+                  })
+                  .up();
               }
               xmlApp.up();
             });
@@ -318,7 +355,7 @@ function discovery(req, res) {
       }
       xmlDiscovery.up();
     } catch (err) {
-      ctx.logger.error('wopiDiscovery error:%s', err.stack);
+      ctx.logger.error('wopiDiscovery error:', err);
     } finally {
       res.setHeader('Content-Type', 'text/xml');
       res.send(xml.end());
@@ -342,7 +379,7 @@ function collaboraCapabilities(req, res) {
       yield ctx.initTenantCache();
       ctx.logger.info('collaboraCapabilities start');
     } catch (err) {
-      ctx.logger.error('collaboraCapabilities error:%s', err.stack);
+      ctx.logger.error('collaboraCapabilities error:', err);
     } finally {
       utils.fillResponseSimple(res, JSON.stringify(output), 'application/json');
       ctx.logger.info('collaboraCapabilities end');
@@ -397,12 +434,22 @@ function getWopiErrorMessage(statusCode) {
       return 'Precondition Failed - lock token mismatch';
     case 413:
       return 'Payload Too Large - file size exceeds limits';
+    case 429:
+      return 'Too Many Requests - the host is rate limiting';
     case 500:
       return 'Internal server error or invalid proof keys';
     case 501:
       return 'Not Implemented - operation not supported';
+    case 502:
+      return 'Bad Gateway - the host is unreachable behind its proxy';
+    case 503:
+      return 'Service Unavailable - the host is temporarily down';
+    case 504:
+      return 'Gateway Timeout - the host did not answer its proxy';
     case 507:
       return 'Insufficient Storage - not enough storage space';
+    case undefined:
+      return 'No HTTP status - timeout or connection error';
     default:
       return 'Unknown error';
   }
@@ -480,11 +527,20 @@ function checkAndInvalidateCache(ctx, docId, fileInfo) {
             const cacheModified = commonInfo.fileInfo.LastModifiedTime;
             ctx.logger.debug('wopiEditor version fileInfo=%s; cache=%s', fileInfoVersion, cacheVersion);
             ctx.logger.debug('wopiEditor LastModifiedTime fileInfo=%s; cache=%s', fileInfoModified, cacheModified);
-            if (fileInfoVersion !== cacheVersion || fileInfoModified !== cacheModified) {
+            if (isUpdateVersion && canvasService.isFinalSaveInProgress(ctx, row)) {
+              // A final save is still sending or completing (its PutFile is what
+              // changed the version), its cleanup is running, or an open is
+              // taking its row over.  Leave the row: the open is view-only until
+              // the save is done or its status expires.
+              ctx.logger.debug('wopiEditor skips the cache check while a final save is pending');
+            } else if (fileInfoVersion !== cacheVersion || fileInfoModified !== cacheModified) {
+              // Clean up the row as it was read: a row that changed meanwhile
+              // belongs to someone else.
               const mask = new taskResult.TaskResultData();
               mask.tenant = ctx.tenant;
               mask.key = docId;
-              mask.last_open_date = row.last_open_date;
+              mask.status = row.status;
+              mask.statusInfo = row.status_info;
               //cleanupRes can be false in case of simultaneous opening. it is OK
               const cleanupRes = yield canvasService.cleanupCacheIf(ctx, mask);
               ctx.logger.debug('wopiEditor cleanupRes=%s', cleanupRes);
@@ -507,42 +563,61 @@ function parsePutFileResponse(ctx, postRes) {
       //collabora nexcloud connector
       body = JSON.parse(postRes.body);
     } catch (e) {
-      ctx.logger.debug('wopi PutFile body parse error: %s', e.stack);
+      ctx.logger.debug('wopi PutFile body parse error:', e);
     }
   }
   return body;
 }
+/**
+ * @param {object} ctx
+ * @param {string} lang
+ * @param {string} ui
+ * @param {string} fileType
+ * @returns {Promise<{filePath: string, size: number, templateFileType: string}>}
+ */
+async function getNewFileTemplateMeta(ctx, lang, ui, fileType) {
+  const tenNewFileTemplate = ctx.getCfg('services.CoAuthoring.server.newFileTemplate', cfgNewFileTemplate);
+  if (templatesFolderLocalesCache === null) {
+    const dirContent = await readdir(`${tenNewFileTemplate}/`, {withFileTypes: true});
+    templatesFolderLocalesCache = dirContent.filter(dirObject => dirObject.isDirectory()).map(dirObject => dirObject.name);
+  }
+
+  const localePrefix = lang || ui || 'en';
+  let locale =
+    constants.TEMPLATES_FOLDER_LOCALE_COLLISON_MAP[localePrefix] ?? templatesFolderLocalesCache.find(locale => locale.startsWith(localePrefix));
+  if (locale === undefined) {
+    locale = constants.TEMPLATES_DEFAULT_LOCALE;
+  }
+
+  const templateFileType = newFileTemplateUtils.getNewFileTemplateExt(fileType);
+  // the same test discovery uses to advertise editnew, so a host can only ask for a template we told it exists
+  const templatesFolderExts = await getTemplatesFolderExts(ctx);
+  if (!templatesFolderExts[templateFileType]) {
+    throw new Error(`new file template: "${templateFileType}" is not an advertised template extension`);
+  }
+  const templateRoot = path.resolve(tenNewFileTemplate);
+  const filePath = path.join(templateRoot, locale, `new.${templateFileType}`);
+  // independent of the check above, so a later refactor that widens the accepted file type cannot reach outside the folder
+  if (!filePath.startsWith(templateRoot + path.sep)) {
+    throw new Error(`new file template: "${filePath}" escapes "${templateRoot}"`);
+  }
+  if (!templateFilesSizeCache[filePath]) {
+    templateFilesSizeCache[filePath] = await lstat(filePath);
+  }
+  return {filePath, size: templateFilesSizeCache[filePath].size, templateFileType};
+}
 async function checkAndReplaceEmptyFile(ctx, fileInfo, wopiSrc, access_token, access_token_ttl, lang, ui, fileType) {
   // TODO: throw error if format not supported?
   if (fileInfo.Size === 0 && fileType.length !== 0) {
-    const tenNewFileTemplate = ctx.getCfg('services.CoAuthoring.server.newFileTemplate', cfgNewFileTemplate);
-
     //Create new files using Office for the web
     const wopiParams = getWopiParams(undefined, fileInfo, wopiSrc, access_token, access_token_ttl);
 
-    if (templatesFolderLocalesCache === null) {
-      const dirContent = await readdir(`${tenNewFileTemplate}/`, {withFileTypes: true});
-      templatesFolderLocalesCache = dirContent.filter(dirObject => dirObject.isDirectory()).map(dirObject => dirObject.name);
-    }
-
-    const localePrefix = lang || ui || 'en';
-    let locale =
-      constants.TEMPLATES_FOLDER_LOCALE_COLLISON_MAP[localePrefix] ?? templatesFolderLocalesCache.find(locale => locale.startsWith(localePrefix));
-    if (locale === undefined) {
-      locale = constants.TEMPLATES_DEFAULT_LOCALE;
-    }
-
-    const filePath = `${tenNewFileTemplate}/${locale}/new.${fileType}`;
-    if (!templateFilesSizeCache[filePath]) {
-      templateFilesSizeCache[filePath] = await lstat(filePath);
-    }
-
-    const templateFileInfo = templateFilesSizeCache[filePath];
+    const {filePath, size, templateFileType} = await getNewFileTemplateMeta(ctx, lang, ui, fileType);
     const templateFileStream = createReadStream(filePath);
-    const postRes = await putFile(ctx, wopiParams, undefined, templateFileStream, templateFileInfo.size, fileInfo.UserId, false, false, false);
+    const postRes = await putFile(ctx, wopiParams, undefined, templateFileStream, size, fileInfo.UserId, false, false, false, templateFileType);
     if (postRes) {
       //update Size
-      fileInfo.Size = templateFileInfo.size;
+      fileInfo.Size = size;
       const body = parsePutFileResponse(ctx, postRes);
       //collabora nexcloud connector
       if (body?.LastModifiedTime) {
@@ -552,23 +627,37 @@ async function checkAndReplaceEmptyFile(ctx, fileInfo, wopiSrc, access_token, ac
     }
   }
 }
-function createDocId(ctx, wopiSrc, mode, fileInfo) {
-  const fileId = wopiSrc.substring(wopiSrc.lastIndexOf('/') + 1);
-  let docId = undefined;
-  if ('view' !== mode) {
-    docId = `${fileId}`;
-  } else {
-    //todo rename operation requires lock
-    fileInfo.SupportsRename = false;
-    //todo change docId to avoid empty cache after editors are gone
-    if (fileInfo.LastModifiedTime) {
-      docId = `view.${fileId}.${fileInfo.LastModifiedTime}`;
-    } else {
-      docId = `view.${fileId}.${fileInfo.Version}`;
-    }
+// only the fragment is dropped, because it never reaches the host; every other part of the url is what the launch named
+function getWopiResourceIdentity(wopiSrc) {
+  const parsed = new URL(wopiSrc);
+  if ('http:' !== parsed.protocol && 'https:' !== parsed.protocol) {
+    throw new TypeError(`wopiSrc is not an http(s) url: ${parsed.protocol}`);
   }
-  docId = docId.replace(constants.DOC_ID_REPLACE_REGEX, '_').substring(0, constants.DOC_ID_MAX_LENGTH);
-  return docId;
+  parsed.hash = '';
+  return parsed.href;
+}
+// the launch address identifies the document for the whole session; the working address may move with a redirect
+function getDocIdIdentity(userAuth) {
+  return userAuth.wopiSrcOriginal ?? userAuth.wopiSrc;
+}
+// a wopi host is a separate authority, so the document identity is the whole address it was launched from
+function createDocId(ctx, wopiSrc, mode, fileInfo) {
+  // a document nobody can address must fail the open rather than share a key with the next unusable one
+  const resource = getWopiResourceIdentity(wopiSrc);
+  //todo change docId to avoid empty cache after editors are gone
+  // every mode other than view edits the same document, the way the rest of the flow reads it
+  const isView = 'view' === mode;
+  const parts = [WOPI_DOC_ID_HASH_DOMAIN, isView ? 'view' : 'edit', resource];
+  if (isView) {
+    // the old key interpolated the value into a string, so a numeric version keeps naming the same document
+    const version = fileInfo.LastModifiedTime || fileInfo.Version;
+    if (undefined === version || null === version || '' === version) {
+      throw new TypeError('wopi CheckFileInfo reports no version to separate the view cache by');
+    }
+    parts.push(String(version));
+  }
+  // a fixed array of strings serializes unambiguously, so no field can be shifted into the next one
+  return `wopi_${crypto.createHash('sha256').update(JSON.stringify(parts)).digest('base64url')}`;
 }
 async function preOpen(ctx, lockId, docId, fileInfo, userAuth, baseUrl, fileType) {
   //todo move to lock and common info saving to websocket connection
@@ -589,21 +678,24 @@ async function preOpen(ctx, lockId, docId, fileInfo, userAuth, baseUrl, fileType
 /**
  * Prepares document for editing by creating document ID and validating cache
  * @param {operationContext.Context} ctx - The operation context
- * @param {string} wopiSrc - The WOPI source URL
  * @param {Object} fileInfo - File information from WOPI
- * @param {Object} userAuth - User authentication object
+ * @param {Object} userAuth - User authentication object, carrying the launch address the document key is derived from
  * @param {string} fileType - File type
  * @param {string} baseUrl - Base URL for internal file endpoints
  * @param {Object} params - Parameters object to update
  * @returns {Promise<boolean>} Promise resolving to success result
  */
-async function prepareDocumentForEditing(ctx, wopiSrc, fileInfo, userAuth, fileType, baseUrl, params) {
+async function prepareDocumentForEditing(ctx, fileInfo, userAuth, fileType, baseUrl, params) {
   let retryInViewMode = false;
 
   do {
-    // Create document ID
-    const docId = createDocId(ctx, wopiSrc, userAuth.mode, fileInfo);
+    // a redirect only moves where the file is fetched from, it never renames the document it identifies
+    const docId = createDocId(ctx, getDocIdIdentity(userAuth), userAuth.mode, fileInfo);
     params.key = docId;
+    if ('view' === userAuth.mode) {
+      //todo rename operation requires lock
+      fileInfo.SupportsRename = false;
+    }
 
     // Check and invalidate cache
     const checkRes = await checkAndInvalidateCache(ctx, docId, fileInfo);
@@ -653,7 +745,7 @@ function getEditorHtml(req, res) {
       const tenTokenOutboxExpires = ctx.getCfg('services.CoAuthoring.token.outbox.expires', cfgTokenOutboxExpires);
       const tenWopiFileInfoBlockList = ctx.getCfg('wopi.fileInfoBlockList', cfgWopiFileInfoBlockList);
 
-      const wopiSrc = req.query['wopisrc'];
+      let wopiSrc = req.query['wopisrc'];
       const fileId = wopiSrc.substring(wopiSrc.lastIndexOf('/') + 1);
       ctx.setDocId(fileId);
       const usid = req.query['usid'] || crypto.randomUUID();
@@ -678,6 +770,8 @@ function getEditorHtml(req, res) {
       // Create user authentication object
       const userAuth = (params.userAuth = {
         wopiSrc,
+        // kept for the lifetime of the session, so a redirect can never move the document identity
+        wopiSrcOriginal: wopiSrc,
         access_token,
         access_token_ttl,
         userSessionId: usid,
@@ -685,13 +779,17 @@ function getEditorHtml(req, res) {
         forcedViewMode: false
       });
 
-      const fileInfo = (params.fileInfo = yield checkFileInfo(ctx, wopiSrc, access_token, sc));
+      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, access_token, sc, true);
+      params.fileInfo = fileInfo;
       if (!fileInfo || fileInfo.error) {
-        if (fileInfo && fileInfo.error) {
-          params.statusCode = fileInfo.statusCode;
-        }
+        if (fileInfo?.error) params.statusCode = fileInfo.statusCode;
         params.fileInfo = {};
         return;
+      }
+      if (redirectedWopiSrc) {
+        ctx.logger.info('wopiEditor: updating wopiSrc after redirect %s -> %s', wopiSrc, redirectedWopiSrc);
+        wopiSrc = redirectedWopiSrc;
+        userAuth.wopiSrc = wopiSrc;
       }
       const fileType = getFileTypeByInfo(fileInfo);
       if (!shutdownFlag) {
@@ -699,14 +797,14 @@ function getEditorHtml(req, res) {
       }
 
       const canEdit = fileInfo.UserCanOnlyComment || fileInfo.UserCanWrite || fileInfo.UserCanReview;
-      if (!canEdit) {
+      if (!canEdit && userAuth.mode !== 'view') {
         ctx.logger.warn('wopiEditor: edit mode is not allowed, fallback to view mode');
         userAuth.mode = 'view';
         userAuth.forcedViewMode = true;
       }
 
       // Prepare document for editing (docId, cache validation)
-      const prepareResult = yield prepareDocumentForEditing(ctx, wopiSrc, fileInfo, userAuth, fileType, utils.getBaseUrlByRequest(ctx, req), params);
+      const prepareResult = yield prepareDocumentForEditing(ctx, fileInfo, userAuth, fileType, utils.getBaseUrlByRequest(ctx, req), params);
       if (!prepareResult) {
         params.fileInfo = {};
         return;
@@ -719,23 +817,27 @@ function getEditorHtml(req, res) {
         delete params.fileInfo[item];
       });
 
-      const options = {algorithm: tenTokenOutboxAlgorithm, expiresIn: tenTokenOutboxExpires};
-      const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Browser);
-      params.token = jwt.sign(params, utils.getJwtHsKey(secret), options);
+      params.token = yield jwtService.signToken(ctx, constants.JWT_PURPOSE_BROWSER_OPEN, params, tenTokenOutboxAlgorithm, tenTokenOutboxExpires);
     } catch (err) {
-      ctx.logger.error('wopiEditor error: %s', err.stack);
+      ctx.logger.error('wopiEditor error:', err);
       params.fileInfo = {};
     } finally {
       ctx.logger.debug('wopiEditor render params=%j', params);
       try {
         res.render('editor-wopi', params);
       } catch (err) {
-        ctx.logger.error('wopiEditor error:%s', err.stack);
+        ctx.logger.error('wopiEditor error:', err);
         res.sendStatus(400);
       }
       ctx.logger.info('wopiEditor end');
     }
   });
+}
+// sign with a key derived from the purpose so this token cannot pass as an inbox token
+async function signConvertStatusToken(ctx, docId, wopiSrc) {
+  const tenTokenOutboxAlgorithm = ctx.getCfg('services.CoAuthoring.token.outbox.algorithm', cfgTokenOutboxAlgorithm);
+  const tenTokenOutboxExpires = ctx.getCfg('services.CoAuthoring.token.outbox.expires', cfgTokenOutboxExpires);
+  return await jwtService.signToken(ctx, constants.JWT_PURPOSE_WOPI_CONVERT, {docId, wopiSrc}, tenTokenOutboxAlgorithm, tenTokenOutboxExpires);
 }
 function getConverterHtml(req, res) {
   return co(function* () {
@@ -744,11 +846,9 @@ function getConverterHtml(req, res) {
     try {
       ctx.initFromRequest(req);
       yield ctx.initTenantCache();
-      const tenTokenOutboxAlgorithm = ctx.getCfg('services.CoAuthoring.token.outbox.algorithm', cfgTokenOutboxAlgorithm);
-      const tenTokenOutboxExpires = ctx.getCfg('services.CoAuthoring.token.outbox.expires', cfgTokenOutboxExpires);
       const tenWopiHost = ctx.getCfg('wopi.host', cfgWopiHost);
 
-      const wopiSrc = req.query['wopisrc'];
+      let wopiSrc = req.query['wopisrc'];
       const fileId = wopiSrc.substring(wopiSrc.lastIndexOf('/') + 1);
       ctx.setDocId(fileId);
       ctx.logger.info('convert-and-edit start');
@@ -760,9 +860,9 @@ function getConverterHtml(req, res) {
 
       if (!(wopiSrc && access_token && access_token_ttl && ext && targetext)) {
         ctx.logger.debug(
-          'convert-and-edit invalid params: WOPISrc=%s; access_token=%s; access_token_ttl=%s; ext=%s; targetext=%s',
+          'convert-and-edit invalid params: WOPISrc=%s; hasAccessToken=%s; access_token_ttl=%s; ext=%s; targetext=%s',
           wopiSrc,
-          access_token,
+          !!access_token,
           access_token_ttl,
           ext,
           targetext
@@ -770,10 +870,11 @@ function getConverterHtml(req, res) {
         return;
       }
 
-      const fileInfo = yield checkFileInfo(ctx, wopiSrc, access_token);
+      const {fileInfo, redirectedWopiSrc} = yield checkFileInfo(ctx, wopiSrc, access_token, undefined, true);
       if (!fileInfo || fileInfo.error) {
         return;
       }
+      if (redirectedWopiSrc) wopiSrc = redirectedWopiSrc;
 
       const wopiParams = getWopiParams(undefined, fileInfo, wopiSrc, access_token, access_token_ttl);
 
@@ -783,28 +884,43 @@ function getConverterHtml(req, res) {
         params.statusHandler = `${baseUrl}/hosting/wopi/convert-and-edit-handler`;
         params.statusHandler += `?${constants.SHARD_KEY_WOPI_NAME}=${encodeURIComponent(wopiSrc)}&access_token=${encodeURIComponent(access_token)}`;
         params.statusHandler += `&targetext=${encodeURIComponent(targetext)}&docId=${encodeURIComponent(docId)}`;
-        const tokenData = {docId};
-        const options = {algorithm: tenTokenOutboxAlgorithm, expiresIn: tenTokenOutboxExpires};
-        const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Browser);
-        const token = jwt.sign(tokenData, utils.getJwtHsKey(secret), options);
+        const token = yield signConvertStatusToken(ctx, docId, wopiSrc);
 
         params.statusHandler += `&token=${encodeURIComponent(token)}`;
       }
     } catch (err) {
-      ctx.logger.error('convert-and-edit error:%s', err.stack);
+      ctx.logger.error('convert-and-edit error:', err);
     } finally {
       ctx.logger.debug('convert-and-edit render params=%j', params);
       try {
         res.render('convert-and-edit-wopi', params);
       } catch (err) {
-        ctx.logger.error('convert-and-edit error:%s', err.stack);
+        ctx.logger.error('convert-and-edit error:', err);
         res.sendStatus(400);
       }
       ctx.logger.info('convert-and-edit end');
     }
   });
 }
-function putFile(ctx, wopiParams, data, dataStream, dataSize, userLastChangeId, isModifiedByUser, isAutosave, isExitSave) {
+/**
+ * Sends the file to the WOPI host (PutFile).
+ * @param {boolean} [optRethrow] - Throw a failed request instead of returning null, so the
+ *   caller can retry it (the final save retries 429, 5xx and timeouts like a normal callback)
+ * @returns {Promise<object|null>} the response, or null if the file was not sent
+ */
+function putFile(
+  ctx,
+  wopiParams,
+  data,
+  dataStream,
+  dataSize,
+  userLastChangeId,
+  isModifiedByUser,
+  isAutosave,
+  isExitSave,
+  optContentTypeExt,
+  optRethrow
+) {
   return co(function* () {
     let postRes = null;
     try {
@@ -817,11 +933,6 @@ function putFile(ctx, wopiParams, data, dataStream, dataSize, userLastChangeId, 
       const fileInfo = wopiParams.commonInfo.fileInfo;
       const userAuth = wopiParams.userAuth;
       const uri = `${userAuth.wopiSrc}/contents?access_token=${encodeURIComponent(userAuth.access_token)}`;
-      const filterStatus = yield checkIpFilter(ctx, uri);
-      if (0 !== filterStatus) {
-        return postRes;
-      }
-
       //collabora nexcloud connector sets only UserCanWrite=true
       const canEdit = fileInfo.UserCanOnlyComment || fileInfo.UserCanWrite || fileInfo.UserCanReview;
       if (fileInfo && (fileInfo.SupportsUpdate || canEdit)) {
@@ -836,12 +947,20 @@ function putFile(ctx, wopiParams, data, dataStream, dataSize, userLastChangeId, 
           //collabora nexcloud connector
           headers['X-LOOL-WOPI-Timestamp'] = wopiParams.LastModifiedTime;
         }
-        headers['Content-Type'] = mime.getType(getFileTypeByInfo(fileInfo));
+        headers['Content-Type'] = mime.getType(optContentTypeExt || getFileTypeByInfo(fileInfo));
 
         ctx.logger.debug('wopi PutFile request uri=%s headers=%j', uri, headers);
-        //isInJwtToken is true because it passed checkIpFilter for wopi
-        const isInJwtToken = true;
-        postRes = yield utils.postRequestPromise(ctx, uri, data, dataStream, dataSize, tenCallbackRequestTimeout, undefined, isInJwtToken, headers);
+        if (typeof dataStream === 'function') {
+          const streamObj = yield dataStream();
+          dataStream = streamObj.readStream;
+        }
+        postRes = yield wopiEgress.post(ctx, uri, {
+          timeout: tenCallbackRequestTimeout,
+          headers,
+          data,
+          dataStream,
+          dataSize
+        });
         ctx.logger.debug('wopi PutFile response headers=%j', postRes.response.headers);
         ctx.logger.debug('wopi PutFile response body:%s', postRes.body);
       } else {
@@ -849,7 +968,12 @@ function putFile(ctx, wopiParams, data, dataStream, dataSize, userLastChangeId, 
       }
     } catch (err) {
       const errorMsg = getWopiErrorMessage(err.statusCode);
-      ctx.logger.error('wopi PutFile error status=%d (%s):%s', err.statusCode, errorMsg, err.stack);
+      if (optRethrow) {
+        // The caller logs the error and decides whether to retry: log only what the status means here.
+        ctx.logger.warn('wopi PutFile error status=%s (%s): %s', err.statusCode ?? 'none', errorMsg, err.message);
+        throw err;
+      }
+      ctx.logger.error('wopi PutFile error status=%s (%s):', err.statusCode ?? 'none', errorMsg, err);
     } finally {
       ctx.logger.info('wopi PutFile end');
     }
@@ -864,11 +988,6 @@ function putRelativeFile(ctx, wopiSrc, access_token, data, dataStream, dataSize,
       const tenCallbackRequestTimeout = ctx.getCfg('services.CoAuthoring.server.callbackRequestTimeout', cfgCallbackRequestTimeout);
 
       const uri = `${wopiSrc}?access_token=${encodeURIComponent(access_token)}`;
-      const filterStatus = yield checkIpFilter(ctx, uri);
-      if (0 !== filterStatus) {
-        return res;
-      }
-
       const headers = {'X-WOPI-Override': 'PUT_RELATIVE', 'X-WOPI-SuggestedTarget': utf7.encode(suggestedTarget || suggestedExt)};
       if (isFileConversion) {
         headers['X-WOPI-FileConversion'] = isFileConversion;
@@ -877,25 +996,23 @@ function putRelativeFile(ctx, wopiSrc, access_token, data, dataStream, dataSize,
       headers['Content-Type'] = mime.getType(suggestedExt);
 
       ctx.logger.debug('wopi putRelativeFile request uri=%s headers=%j', uri, headers);
-      //isInJwtToken is true because it passed checkIpFilter for wopi
-      const isInJwtToken = true;
-      const postRes = yield utils.postRequestPromise(
-        ctx,
-        uri,
+      if (typeof dataStream === 'function') {
+        const streamObj = yield dataStream();
+        dataStream = streamObj.readStream;
+      }
+      const postRes = yield wopiEgress.post(ctx, uri, {
+        timeout: tenCallbackRequestTimeout,
+        headers,
         data,
         dataStream,
-        dataSize,
-        tenCallbackRequestTimeout,
-        undefined,
-        isInJwtToken,
-        headers
-      );
+        dataSize
+      });
       ctx.logger.debug('wopi putRelativeFile response headers=%j', postRes.response.headers);
       ctx.logger.debug('wopi putRelativeFile response body:%s', postRes.body);
       res = JSON.parse(postRes.body);
     } catch (err) {
       const errorMsg = getWopiErrorMessage(err.statusCode);
-      ctx.logger.error('wopi putRelativeFile error status=%d (%s):%s', err.statusCode, errorMsg, err.stack);
+      ctx.logger.error('wopi putRelativeFile error status=%d (%s):', err.statusCode, errorMsg, err);
     } finally {
       ctx.logger.info('wopi putRelativeFile end');
     }
@@ -921,11 +1038,6 @@ async function renameFile(ctx, wopiParams, name) {
     const fileInfo = wopiParams.commonInfo.fileInfo;
     const userAuth = wopiParams.userAuth;
     const uri = `${userAuth.wopiSrc}?access_token=${encodeURIComponent(userAuth.access_token)}`;
-    const filterStatus = await checkIpFilter(ctx, uri);
-    if (0 !== filterStatus) {
-      return res;
-    }
-
     if (fileInfo && fileInfo.SupportsRename) {
       const fileNameMaxLength = fileInfo.FileNameMaxLength || 255;
       name = name.substring(0, fileNameMaxLength);
@@ -935,19 +1047,7 @@ async function renameFile(ctx, wopiParams, name) {
       await wopiUtils.fillStandardHeaders(ctx, headers, uri, userAuth.access_token);
 
       ctx.logger.debug('wopi RenameFile request uri=%s headers=%j', uri, headers);
-      //isInJwtToken is true because it passed checkIpFilter for wopi
-      const isInJwtToken = true;
-      const postRes = await utils.postRequestPromise(
-        ctx,
-        uri,
-        undefined,
-        undefined,
-        undefined,
-        tenCallbackRequestTimeout,
-        undefined,
-        isInJwtToken,
-        headers
-      );
+      const postRes = await wopiEgress.post(ctx, uri, {timeout: tenCallbackRequestTimeout, headers});
       ctx.logger.debug('wopi RenameFile response headers=%j body=%s', postRes.response.headers, postRes.body);
       if (postRes.body) {
         res = JSON.parse(postRes.body);
@@ -960,7 +1060,7 @@ async function renameFile(ctx, wopiParams, name) {
     }
   } catch (err) {
     const errorMsg = getWopiErrorMessage(err.statusCode);
-    ctx.logger.error('wopi RenameFile error status=%d (%s):%s', err.statusCode, errorMsg, err.stack);
+    ctx.logger.error('wopi RenameFile error status=%d (%s):', err.statusCode, errorMsg, err);
   } finally {
     ctx.logger.info('wopi RenameFile end');
   }
@@ -978,23 +1078,22 @@ async function refreshFile(ctx, wopiParams, baseUrl) {
     const tenTokenOutboxAlgorithm = ctx.getCfg('services.CoAuthoring.token.outbox.algorithm', cfgTokenOutboxAlgorithm);
     const tenTokenOutboxExpires = ctx.getCfg('services.CoAuthoring.token.outbox.expires', cfgTokenOutboxExpires);
 
-    const fileInfo = await checkFileInfo(ctx, userAuth.wopiSrc, userAuth.access_token);
+    const {fileInfo, redirectedWopiSrc} = await checkFileInfo(ctx, userAuth.wopiSrc, userAuth.access_token);
     if (!fileInfo || fileInfo.error) {
       return;
     }
+    if (redirectedWopiSrc) userAuth.wopiSrc = redirectedWopiSrc;
     const fileType = getFileTypeByInfo(fileInfo);
 
     res = {userAuth, fileInfo, queryParams: undefined};
-    const prepareResult = await prepareDocumentForEditing(ctx, userAuth.wopiSrc, fileInfo, userAuth, fileType, baseUrl, res);
+    const prepareResult = await prepareDocumentForEditing(ctx, fileInfo, userAuth, fileType, baseUrl, res);
     if (!prepareResult) {
       return;
     }
-    const options = {algorithm: tenTokenOutboxAlgorithm, expiresIn: tenTokenOutboxExpires};
-    const secret = await tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Browser);
-    res.token = jwt.sign(res, utils.getJwtHsKey(secret), options);
+    res.token = await jwtService.signToken(ctx, constants.JWT_PURPOSE_BROWSER_OPEN, res, tenTokenOutboxAlgorithm, tenTokenOutboxExpires);
   } catch (err) {
     res = undefined;
-    ctx.logger.error('wopi error RefreshFile:%s', err.stack);
+    ctx.logger.error('wopi error RefreshFile:', err);
   } finally {
     ctx.logger.info('wopi RefreshFile end');
   }
@@ -1007,45 +1106,42 @@ async function refreshFile(ctx, wopiParams, baseUrl) {
  * @param {string} wopiSrc - The WOPI source URL
  * @param {string} access_token - Access token
  * @param {string} opt_sc - Optional session context
+ * @param {boolean} opt_mayPin - The request opens a document, so the WOPI host may be pinned (see wopiEgress.pinHost)
  * @returns {Promise<Object>} File info object or error object
  *   - Success: File info object with properties
  *   - Error: {error: true, statusCode: 401|404|500}
  */
-async function checkFileInfo(ctx, wopiSrc, access_token, opt_sc) {
-  let result = null;
+async function checkFileInfo(ctx, wopiSrc, access_token, opt_sc, opt_mayPin) {
   try {
     ctx.logger.info('wopi checkFileInfo start');
     const tenDownloadTimeout = ctx.getCfg('FileConverter.converter.downloadTimeout', cfgDownloadTimeout);
-
     const uri = `${wopiSrc}?access_token=${encodeURIComponent(access_token)}`;
-    const filterStatus = await checkIpFilter(ctx, uri);
-    if (0 !== filterStatus) {
-      const errorMsg = getWopiErrorMessage(403);
-      ctx.logger.error('wopi checkFileInfo error status=%d (%s)', 403, errorMsg);
-      return {error: true, statusCode: 403};
-    }
-    const headers = {};
-    if (opt_sc) {
-      headers['X-WOPI-SessionContext'] = opt_sc;
-    }
+    const headers = opt_sc ? {'X-WOPI-SessionContext': opt_sc} : {};
     await wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
-    ctx.logger.debug('wopi checkFileInfo request uri=%s headers=%j', uri, headers);
-    //isInJwtToken is true because it passed checkIpFilter for wopi
-    const isInJwtToken = true;
-    const getRes = await utils.downloadUrlPromise(ctx, uri, tenDownloadTimeout, undefined, undefined, isInJwtToken, headers);
-    ctx.logger.debug(`wopi checkFileInfo headers=%j body=%s`, getRes.response.headers, getRes.body);
-    result = JSON.parse(getRes.body);
+    ctx.logger.debug('wopi GET request uri=%s headers=%j', uri, headers);
+    // only a launch that carries an access token may pin, and only once its host answered CheckFileInfo
+    const mayPin = !!opt_mayPin && !!access_token;
+    const getRes = await wopiEgress.download(ctx, uri, {timeout: tenDownloadTimeout, headers, kind: 'checkFileInfo', access_token, mayPin});
+    let redirectedWopiSrc;
+    if (getRes.wopiFinalUri !== uri) {
+      const rUrl = new URL(getRes.wopiFinalUri);
+      rUrl.search = '';
+      redirectedWopiSrc = rUrl.toString();
+      ctx.logger.info('wopi checkFileInfo redirect: %s -> %s', wopiSrc, redirectedWopiSrc);
+    }
+    ctx.logger.debug('wopi checkFileInfo headers=%j body=%s', getRes.response.headers, getRes.body);
+    const fileInfo = JSON.parse(getRes.body);
+    if (mayPin && !(await wopiEgress.pinHost(ctx, wopiSrc))) {
+      ctx.logger.warn('wopi checkFileInfo: another WOPI host was pinned first, %s is refused', new URL(wopiSrc).origin);
+      return {fileInfo: {error: true, statusCode: 403}};
+    }
+    return {fileInfo, redirectedWopiSrc};
   } catch (err) {
-    const errorMsg = getWopiErrorMessage(err.statusCode);
-    ctx.logger.error('wopi checkFileInfo error status=%d (%s):%s', err.statusCode, errorMsg, err.stack);
-    result = {
-      error: true,
-      statusCode: err.statusCode
-    };
+    ctx.logger.error('wopi checkFileInfo error status=%d (%s):', err.statusCode, getWopiErrorMessage(err.statusCode), err);
+    return {fileInfo: {error: true, statusCode: err.statusCode}};
   } finally {
     ctx.logger.info('wopi checkFileInfo end');
   }
-  return result;
 }
 async function lock(ctx, command, lockId, fileInfo, userAuth) {
   const res = {error: false, statusCode: undefined};
@@ -1061,29 +1157,10 @@ async function lock(ctx, command, lockId, fileInfo, userAuth) {
       const wopiSrc = userAuth.wopiSrc;
       const access_token = userAuth.access_token;
       const uri = `${wopiSrc}?access_token=${encodeURIComponent(access_token)}`;
-      const filterStatus = await checkIpFilter(ctx, uri);
-      if (0 !== filterStatus) {
-        res.error = true;
-        res.statusCode = 403;
-        return res;
-      }
-
       const headers = {'X-WOPI-Override': command, 'X-WOPI-Lock': lockId};
       await wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
       ctx.logger.debug('wopi %s request uri=%s headers=%j', command, uri, headers);
-      //isInJwtToken is true because it passed checkIpFilter for wopi
-      const isInJwtToken = true;
-      const postRes = await utils.postRequestPromise(
-        ctx,
-        uri,
-        undefined,
-        undefined,
-        undefined,
-        tenCallbackRequestTimeout,
-        undefined,
-        isInJwtToken,
-        headers
-      );
+      const postRes = await wopiEgress.post(ctx, uri, {timeout: tenCallbackRequestTimeout, headers});
       ctx.logger.debug('wopi %s response headers=%j', command, postRes.response.headers);
     } else {
       ctx.logger.info('wopi %s SupportsLocks = false', command);
@@ -1092,7 +1169,7 @@ async function lock(ctx, command, lockId, fileInfo, userAuth) {
     res.error = true;
     res.statusCode = err.statusCode;
     const errorMsg = getWopiErrorMessage(err.statusCode);
-    ctx.logger.error('wopi %s error status=%d (%s):%s', command, err.statusCode, errorMsg, err.stack);
+    ctx.logger.error('wopi %s error status=%d (%s):', command, err.statusCode, errorMsg, err);
   } finally {
     ctx.logger.info('wopi %s end', command);
   }
@@ -1113,27 +1190,10 @@ async function unlock(ctx, wopiParams) {
       const lockId = wopiParams.commonInfo.lockId;
       const access_token = wopiParams.userAuth.access_token;
       const uri = `${wopiSrc}?access_token=${encodeURIComponent(access_token)}`;
-      const filterStatus = await checkIpFilter(ctx, uri);
-      if (0 !== filterStatus) {
-        return;
-      }
-
       const headers = {'X-WOPI-Override': 'UNLOCK', 'X-WOPI-Lock': lockId};
       await wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
       ctx.logger.debug('wopi Unlock request uri=%s headers=%j', uri, headers);
-      //isInJwtToken is true because it passed checkIpFilter for wopi
-      const isInJwtToken = true;
-      const postRes = await utils.postRequestPromise(
-        ctx,
-        uri,
-        undefined,
-        undefined,
-        undefined,
-        tenCallbackRequestTimeout,
-        undefined,
-        isInJwtToken,
-        headers
-      );
+      const postRes = await wopiEgress.post(ctx, uri, {timeout: tenCallbackRequestTimeout, headers});
       ctx.logger.debug('wopi Unlock response headers=%j', postRes.response.headers);
     } else {
       ctx.logger.info('wopi SupportsLocks = false');
@@ -1141,7 +1201,7 @@ async function unlock(ctx, wopiParams) {
     res = true;
   } catch (err) {
     const errorMsg = getWopiErrorMessage(err.statusCode);
-    ctx.logger.error('wopi Unlock error status=%d (%s):%s', err.statusCode, errorMsg, err.stack);
+    ctx.logger.error('wopi Unlock error status=%d (%s):', err.statusCode, errorMsg, err);
   } finally {
     ctx.logger.info('wopi Unlock end');
   }
@@ -1160,16 +1220,6 @@ function numberToBase64(val) {
   return buffer.toString('base64');
 }
 
-function checkIpFilter(ctx, uri) {
-  return co(function* () {
-    const urlParsed = new URL(uri);
-    const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
-    if (0 !== filterStatus) {
-      ctx.logger.warn('wopi checkIpFilter error: url = %s', uri);
-    }
-    return filterStatus;
-  });
-}
 function getWopiParams(lockId, fileInfo, wopiSrc, access_token, access_token_ttl) {
   const commonInfo = {lockId, fileInfo};
   const userAuth = {
@@ -1213,9 +1263,9 @@ async function dummyGetFile(req, res) {
   } catch (err) {
     if (err.code === 'ERR_STREAM_PREMATURE_CLOSE') {
       //xhr.abort case
-      ctx.logger.debug('dummyGetFile error: %s', err.stack);
+      ctx.logger.debug('dummyGetFile error:', err);
     } else {
-      ctx.logger.error('dummyGetFile error:%s', err.stack);
+      ctx.logger.error('dummyGetFile error:', err);
     }
   } finally {
     if (!res.headersSent) {
@@ -1227,12 +1277,14 @@ function dummyOk(req, res) {
   res.sendStatus(200);
 }
 
-exports.checkIpFilter = checkIpFilter;
+exports._checkFileInfoForTesting = checkFileInfo;
+exports._getNewFileTemplateMetaForTesting = getNewFileTemplateMeta;
 exports.discovery = discovery;
 exports.collaboraCapabilities = collaboraCapabilities;
 exports.parseWopiCallback = parseWopiCallback;
 exports.getEditorHtml = getEditorHtml;
 exports.getConverterHtml = getConverterHtml;
+exports.signConvertStatusToken = signConvertStatusToken;
 exports.putFile = putFile;
 exports.parsePutFileResponse = parsePutFileResponse;
 exports.putRelativeFile = putRelativeFile;
@@ -1248,3 +1300,5 @@ exports.setIsShutdown = setIsShutdown;
 exports.dummyCheckFileInfo = dummyCheckFileInfo;
 exports.dummyGetFile = dummyGetFile;
 exports.dummyOk = dummyOk;
+exports._createDocIdForTesting = createDocId;
+exports._getDocIdIdentityForTesting = getDocIdIdentity;
