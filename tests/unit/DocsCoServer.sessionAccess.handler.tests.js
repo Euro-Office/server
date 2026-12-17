@@ -202,4 +202,30 @@ describe('the connection handler keeps a connection within the rights of its fir
     expect(open).toHaveBeenCalledTimes(1);
     expect(open.mock.calls[0][3]).toBe(storedUrl);
   });
+
+  test('a version history view stores no callback address from the client', async () => {
+    jest.spyOn(taskResult, 'select').mockResolvedValue([]);
+    jest.spyOn(tenantManager, 'getTenantLicense').mockResolvedValue([{}, {}]);
+    jest.spyOn(utils, 'checkHostFilter').mockImplementation(function* () {
+      return yield Promise.resolve(0);
+    });
+    const open = jest.spyOn(canvasService, 'commandOpenStartPromise').mockRejectedValue(new Error('stop here'));
+    const payload = {key: docId, url: 'https://host.example/version.docx', version: '1'};
+    const jwtOpen = await docsCoServer.signToken(ctx, payload, 'HS256', 60, commonDefines.c_oAscSecretType.Browser);
+    const {send} = await connect(undefined);
+
+    await send({
+      type: 'auth',
+      token: 'x',
+      jwtOpen,
+      docid: docId,
+      documentCallbackUrl: 'https://client.example/track',
+      user: {id: 'u1', username: 'Viewer'},
+      openCmd: {id: docId, format: 'docx'}
+    });
+
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0][1]).toBe(docId);
+    expect(open.mock.calls[0][3]).toBeUndefined();
+  });
 });
