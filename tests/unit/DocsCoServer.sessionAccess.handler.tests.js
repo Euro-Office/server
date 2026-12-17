@@ -72,6 +72,7 @@ const sqlBase = require('../../DocService/sources/databaseConnectors/baseConnect
 const taskResult = require('../../DocService/sources/taskresult');
 const tenantManager = require('../../Common/sources/tenantManager');
 const utils = require('../../Common/sources/utils');
+const sessionAccess = require('../../DocService/sources/sessionAccess');
 
 const ctx = {tenant: 'localhost', getCfg: (_key, fallback) => fallback, logger: {debug() {}, warn() {}, error() {}}};
 const docId = 'session-access-handler-doc';
@@ -184,7 +185,13 @@ describe('the connection handler keeps a connection within the rights of its fir
       return yield Promise.resolve(0);
     });
     const open = jest.spyOn(canvasService, 'commandOpenStartPromise').mockRejectedValue(new Error('stop here'));
-    const jwtSession = await docsCoServer.fillJwtByConnection(ctx, {docId, permissions: {edit: false}, user: viewer, sessionTimeConnect: 1});
+    const jwtSession = await docsCoServer.fillJwtByConnection(ctx, {
+      docId,
+      permissions: {edit: false},
+      user: viewer,
+      sessionTimeConnect: 1,
+      callbackHash: sessionAccess.hashCallback(storedUrl)
+    });
     const {send} = await connect(undefined);
 
     await send({
@@ -201,6 +208,45 @@ describe('the connection handler keeps a connection within the rights of its fir
 
     expect(open).toHaveBeenCalledTimes(1);
     expect(open.mock.calls[0][3]).toBe(storedUrl);
+  });
+
+  test('a reconnect is refused when its user index now belongs to another user', async () => {
+    // the row was created again: index 1 is now another user's
+    const row = {callback: constants.CHAR_DELIMITER + JSON.stringify({userIndex: 1, callback: 'https://host.example/track?u=other'})};
+    jest.spyOn(taskResult, 'select').mockResolvedValue([row]);
+    jest.spyOn(tenantManager, 'getTenantLicense').mockResolvedValue([{}, {}]);
+    jest.spyOn(utils, 'checkHostFilter').mockImplementation(function* () {
+      return yield Promise.resolve(0);
+    });
+    const open = jest.spyOn(canvasService, 'commandOpenStartPromise').mockRejectedValue(new Error('stop here'));
+    const jwtSession = await docsCoServer.fillJwtByConnection(ctx, {
+      docId,
+      permissions: {edit: true},
+      user: {...viewer, view: false},
+      sessionTimeConnect: 1,
+      callbackHash: sessionAccess.hashCallback('https://host.example/track?u=own')
+    });
+    const {conn, send} = await connect(undefined);
+
+    await send({
+      type: 'auth',
+      token: 'x',
+      jwtSession,
+      docid: docId,
+      documentCallbackUrl: 'https://host.example/track?u=own',
+      mode: 'edit',
+      permissions: {edit: true},
+      user: {id: 'u1', username: 'Viewer'},
+      openCmd: {id: docId, format: 'docx'}
+    });
+
+    expect(open).not.toHaveBeenCalled();
+    expect(sent(conn)).toContainEqual({
+      type: 'disconnectReason',
+      code: constants.SESSION_ABSOLUTE_CODE,
+      description: constants.SESSION_ABSOLUTE_REASON
+    });
+    expect(conn.disconnect).toHaveBeenCalledWith(true);
   });
 
   test('a version history view stores no callback address from the client', async () => {

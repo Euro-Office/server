@@ -2925,7 +2925,11 @@ exports.install = function (server, app, callbackFunction) {
       //todo minimize select calls on opening
       const result = yield taskResult.select(ctx, docId);
       const resultRow = result.length > 0 ? result[0] : null;
-      sessionAccess.restoreCallbackUrl(ctx, data, resultRow);
+      if (!sessionAccess.restoreCallbackUrl(ctx, data, resultRow)) {
+        sendDataDisconnectReason(ctx, conn, constants.SESSION_ABSOLUTE_CODE, constants.SESSION_ABSOLUTE_REASON);
+        conn.disconnect(true);
+        return;
+      }
       if (data.documentCallbackUrl) {
         wopiParams = wopiClient.parseWopiCallback(ctx, data.documentCallbackUrl);
         if (wopiParams && wopiParams.userAuth) {
@@ -3025,6 +3029,7 @@ exports.install = function (server, app, callbackFunction) {
       conn.fileName = data.fileName;
       conn.signedUrl = signedUrl;
       conn.signedFileType = signedFileType;
+      conn.callbackHash = sessionAccess.hashCallback(data.documentCallbackUrl);
       conn.permissions = data.permissions;
       conn.user = {
         id: curUserId,

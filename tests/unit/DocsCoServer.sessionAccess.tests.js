@@ -26,19 +26,26 @@ const wopiAuth = token => JSON.stringify({wopiSrc: 'https://wopi.example/files/1
 
 describe('what a session token fixes for a reconnect', () => {
   test('a viewer stays a viewer', () => {
-    expect(sessionAccess.getSessionAccess(connection({view: true}))).toEqual({mode: 'view'});
+    expect(sessionAccess.getSessionAccess(connection({view: true})).mode).toBe('view');
   });
 
   test('an editor stays an editor', () => {
-    expect(sessionAccess.getSessionAccess(connection({view: false}))).toEqual({mode: 'edit'});
+    expect(sessionAccess.getSessionAccess(connection({view: false})).mode).toBe('edit');
   });
 
-  test('the signed session token carries the mode and no callback address', async () => {
-    const token = await docsCoServer.fillJwtByConnection(ctx, connection({view: true}, {sessionTimeConnect: 1}));
-    const decoded = jwt.decode(token);
+  test('the signed session token carries the mode and the hash of the callback, not the callback', async () => {
+    const callback = 'https://host.example/track?u=1';
+    const conn = connection({view: true}, {sessionTimeConnect: 1, callbackHash: sessionAccess.hashCallback(callback)});
+    const decoded = jwt.decode(await docsCoServer.fillJwtByConnection(ctx, conn));
     expect(decoded.editorConfig.mode).toBe('view');
     expect(decoded.editorConfig.ds_sessionTimeConnect).toBe(1);
+    expect(decoded.editorConfig.ds_callbackHash).toBe(sessionAccess.hashCallback(callback));
     expect(decoded.editorConfig).not.toHaveProperty('callbackUrl');
+    expect(JSON.stringify(decoded)).not.toContain('host.example');
+  });
+
+  test('a connection without a callback gets the hash of none', () => {
+    expect(sessionAccess.getSessionAccess(connection({view: true})).ds_callbackHash).toBe(sessionAccess.hashCallback(undefined));
   });
 });
 
@@ -64,30 +71,60 @@ describe('where the callback address of a connection comes from', () => {
     expect(data.documentCallbackUrl).toBe('https://host.example/track');
   });
 
-  const reconnect = (user, extra = {}) => {
+  const reconnect = (user, ownCallback, extra = {}) => {
     const data = {user, ...extra};
-    sessionAccess.setCallbackUrlFromToken(data, {ds_sessionTimeConnect: 1});
+    sessionAccess.setCallbackUrlFromToken(data, {ds_sessionTimeConnect: 1, ds_callbackHash: sessionAccess.hashCallback(ownCallback)});
     return data;
   };
   const wopiRow = {callback: stored([1, JSON.stringify({fileInfo: {}})], [2, wopiAuth('token-of-2')], [3, wopiAuth('token-of-3')])};
 
   test('a reconnect gets back the one its user opened the document with', () => {
-    const data = reconnect({indexUser: 2});
+    const data = reconnect({indexUser: 2}, 'https://host.example/track?u=2');
     const row = {callback: stored([1, 'https://host.example/track?u=1'], [2, 'https://host.example/track?u=2'])};
-    sessionAccess.restoreCallbackUrl(ctx, data, row);
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, row)).toBe(true);
     expect(data.documentCallbackUrl).toBe('https://host.example/track?u=2');
   });
 
-  test('a reconnect to a document without a stored one gets none', () => {
-    const data = reconnect({indexUser: 2}, {documentCallbackUrl: clientUrl});
-    sessionAccess.restoreCallbackUrl(ctx, data, null);
+  test('a reconnect is refused when its index belongs to another user after the row was created again', () => {
+    // user A had index 1; the row was created again and user B opened the document as index 1
+    const data = reconnect({indexUser: 1}, 'https://host.example/track?u=A', {documentCallbackUrl: clientUrl});
+    const row = {callback: stored([1, 'https://host.example/track?u=B'])};
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, row)).toBe(false);
+    expect(data.documentCallbackUrl).toBeUndefined();
+  });
+
+  test('a reconnect is refused when the fallback entry is not its own', () => {
+    const data = reconnect({indexUser: 5}, 'https://host.example/track?u=A');
+    const row = {callback: stored([1, 'https://host.example/track?u=B'], [2, 'https://host.example/track?u=C'])};
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, row)).toBe(false);
+    expect(data.documentCallbackUrl).toBeUndefined();
+  });
+
+  test('a reconnect to a document without a stored one is refused', () => {
+    const data = reconnect({indexUser: 2}, 'https://host.example/track?u=2', {documentCallbackUrl: clientUrl});
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, null)).toBe(false);
+    expect(data.documentCallbackUrl).toBeUndefined();
+  });
+
+  test('a session token from before the callback hash is refused', () => {
+    const data = {user: {indexUser: 2}, documentCallbackUrl: clientUrl};
+    sessionAccess.setCallbackUrlFromToken(data, {ds_sessionTimeConnect: 1});
+    const row = {callback: stored([2, 'https://host.example/track?u=2'])};
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, row)).toBe(false);
+    expect(data.documentCallbackUrl).toBeUndefined();
+  });
+
+  test('a user who opened the document without a callback reconnects without one', () => {
+    const data = reconnect({indexUser: 3}, undefined, {documentCallbackUrl: clientUrl});
+    const row = {callback: stored([1, 'https://host.example/track?u=1'])};
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, row)).toBe(true);
     expect(data.documentCallbackUrl).toBeUndefined();
   });
 
   test('opening a document keeps the one from its token', () => {
     const data = {user: {indexUser: 2}, documentCallbackUrl: 'https://host.example/new'};
     sessionAccess.setCallbackUrlFromToken(data, {callbackUrl: 'https://host.example/new'});
-    sessionAccess.restoreCallbackUrl(ctx, data, {callback: stored([1, 'https://host.example/old'])});
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, {callback: stored([1, 'https://host.example/old'])})).toBe(true);
     expect(data.documentCallbackUrl).toBe('https://host.example/new');
   });
 
@@ -95,14 +132,20 @@ describe('where the callback address of a connection comes from', () => {
     // sessionTimeConnect and the user index come from the client here, as in the WOPI branch
     const own = wopiAuth('own-token');
     const data = {sessionTimeConnect: 1, user: {indexUser: 3}, documentCallbackUrl: own};
-    sessionAccess.restoreCallbackUrl(ctx, data, wopiRow);
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, wopiRow)).toBe(true);
     expect(data.documentCallbackUrl).toBe(own);
   });
 
   test('a WOPI reconnect gets back its own access token', () => {
-    const data = reconnect({indexUser: 2});
-    sessionAccess.restoreCallbackUrl(ctx, data, wopiRow);
+    const data = reconnect({indexUser: 2}, wopiAuth('token-of-2'));
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, wopiRow)).toBe(true);
     expect(data.documentCallbackUrl).toBe(wopiAuth('token-of-2'));
+  });
+
+  test('a WOPI reconnect never gets the access token now stored under its index for another user', () => {
+    const data = reconnect({indexUser: 3}, wopiAuth('own-token'));
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, wopiRow)).toBe(false);
+    expect(data.documentCallbackUrl).toBeUndefined();
   });
 });
 

@@ -8,21 +8,40 @@
 // What a connection may do is settled by the token it opens the document with.
 // The helpers here keep a later reconnect and a save within that.
 
+const crypto = require('crypto');
 const constants = require('../../Common/sources/constants');
 
-// The auth messages that were filled from a session token. Kept here and not
-// as a field of the message, because the message comes from the client.
-const sessionAuthMessages = new WeakSet();
+// The auth messages that were filled from a session token, with the callback
+// hash of that token. Kept here and not as a field of the message, because the
+// message comes from the client.
+const sessionAuthMessages = new WeakMap();
+
+/**
+ * Hash of the callback a connection uses, for its session token.
+ * For WOPI the callback holds the user's access token, so the token carries
+ * only the hash and never the callback itself.
+ * @param {string} [callback] - callback of the connection
+ * @returns {string} hash, also for a connection without a callback
+ */
+function hashCallback(callback) {
+  return crypto
+    .createHash('sha256')
+    .update('string' === typeof callback ? callback : '')
+    .digest('base64url');
+}
 
 /**
  * The part of a connection's rights that its session token has to carry.
  * A reconnect is authorised by the session token alone, so without the mode in
  * it the client would decide on its own whether it comes back as an editor.
+ * The callback hash lets a reconnect check that the callback stored under its
+ * user index is still the one of its user (indexes start again at 1 when the
+ * document row is created again).
  * @param {object} conn - connection
- * @returns {{mode: string}} fields for editorConfig of the session token
+ * @returns {{mode: string, ds_callbackHash: string}} fields for editorConfig of the session token
  */
 function getSessionAccess(conn) {
-  return {mode: conn.user?.view ? 'view' : 'edit'};
+  return {mode: conn.user?.view ? 'view' : 'edit', ds_callbackHash: conn.callbackHash ?? hashCallback(undefined)};
 }
 
 /**
@@ -40,7 +59,7 @@ function setCallbackUrlFromToken(data, editorConfig) {
     delete data.documentCallbackUrl;
   }
   if (undefined !== editorConfig.ds_sessionTimeConnect) {
-    sessionAuthMessages.add(data);
+    sessionAuthMessages.set(data, editorConfig.ds_callbackHash);
   }
 }
 
@@ -82,16 +101,32 @@ function findStoredCallbackUrl(callbacksStr, userIndex) {
  * Gives a reconnect the callback its user opened the document with.
  * Only for a message that setCallbackUrlFromToken saw with a session token:
  * the user index is then the one of that token, not one the client names.
+ * The stored callback must match the hash in the session token. When the
+ * document row was created again, the index can belong to another user now;
+ * the reconnect is then refused, and the client opens the document again.
  * @param {object} ctx - operation context
  * @param {object} data - auth message, already filled from the session token
  * @param {object} [row] - document row
+ * @returns {boolean} false when the reconnect has to be refused
  */
 function restoreCallbackUrl(ctx, data, row) {
   if (!sessionAuthMessages.has(data)) {
-    return;
+    return true;
   }
-  data.documentCallbackUrl = findStoredCallbackUrl(row?.callback, data.user?.indexUser);
-  ctx.logger.debug('restoreCallbackUrl: userIndex = %s found = %s', data.user?.indexUser, !!data.documentCallbackUrl);
+  const expected = sessionAuthMessages.get(data);
+  delete data.documentCallbackUrl;
+  if (expected === hashCallback(undefined)) {
+    //the user opened the document without a callback
+    return true;
+  }
+  const callback = findStoredCallbackUrl(row?.callback, data.user?.indexUser);
+  const res = 'string' === typeof expected && hashCallback(callback) === expected;
+  if (res) {
+    data.documentCallbackUrl = callback;
+  } else {
+    ctx.logger.warn('restoreCallbackUrl: the stored callback is not the one of the session, userIndex = %s', data.user?.indexUser);
+  }
+  return res;
 }
 
 /**
@@ -110,4 +145,4 @@ function mayStartSave(ctx, conn) {
   return res;
 }
 
-module.exports = {getSessionAccess, setCallbackUrlFromToken, findStoredCallbackUrl, restoreCallbackUrl, mayStartSave};
+module.exports = {hashCallback, getSessionAccess, setCallbackUrlFromToken, findStoredCallbackUrl, restoreCallbackUrl, mayStartSave};
