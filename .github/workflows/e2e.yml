@@ -108,10 +108,12 @@ jobs:
           FROM ${NIGHTLY_IMAGE}
           COPY docservice fileconverter metrics default.json /tmp/srv/
           # The install path is brand-derived (/var/www/<brand>/documentserver);
-          # locate it via the sdkjs dir, then replace the service binaries.
+          # locate it via the sdkjs dir at exactly that depth (license/sdkjs
+          # holds licence texts), then replace the service binaries.
           RUN set -eux; \
-              root="$(dirname "$(find /var/www -maxdepth 5 -type d -name sdkjs -path '*documentserver*' | head -n1)")"; \
-              test -n "$root"; \
+              root="$(find /var/www -mindepth 3 -maxdepth 3 -type d -path '/var/www/*/documentserver/sdkjs')"; \
+              root="${root%/sdkjs}"; \
+              test -d "$root/server/DocService"; \
               install -m0755 /tmp/srv/docservice    "$root/server/DocService/docservice"; \
               install -m0755 /tmp/srv/fileconverter "$root/server/FileConverter/converter"; \
               install -m0755 /tmp/srv/metrics       "$root/server/Metrics/metrics"; \
