@@ -2926,7 +2926,14 @@ exports.install = function (server, app, callbackFunction) {
       const result = yield taskResult.select(ctx, docId);
       const resultRow = result.length > 0 ? result[0] : null;
       if (!sessionAccess.restoreCallbackUrl(ctx, data, resultRow)) {
-        sendDataDisconnectReason(ctx, conn, constants.SESSION_ABSOLUTE_CODE, constants.SESSION_ABSOLUTE_REASON);
+        //the restore code lets an editor without unsaved changes ask the integrator to reload the document;
+        //a WOPI editor asks over this connection, which is closed here, so it gets the code for an expired session
+        //a WOPI client names its WOPISrc when it connects; it only picks the code here
+        if (utils.getWopiSrcByConnection(ctx, conn) || sessionAccess.isWopiDocument(resultRow?.callback)) {
+          sendDataDisconnectReason(ctx, conn, constants.SESSION_ABSOLUTE_CODE, constants.SESSION_ABSOLUTE_REASON);
+        } else {
+          sendDataDisconnectReason(ctx, conn, constants.RESTORE_CODE, constants.RESTORE);
+        }
         conn.disconnect(true);
         return;
       }

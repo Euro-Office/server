@@ -129,6 +129,14 @@ describe('where the callback address of a connection comes from', () => {
     expect(data.documentCallbackUrl).toBeUndefined();
   });
 
+  test('a user who opened the document without a callback is refused when its index now holds one', () => {
+    // the row was created again: index 3 is now another user's
+    const data = reconnect({indexUser: 3}, undefined, {documentCallbackUrl: clientUrl});
+    const row = {callback: stored([3, 'https://host.example/track?u=other'])};
+    expect(sessionAccess.restoreCallbackUrl(ctx, data, row)).toBe(false);
+    expect(data.documentCallbackUrl).toBeUndefined();
+  });
+
   test('opening a document keeps the one from its token', () => {
     const data = {user: {indexUser: 2}, documentCallbackUrl: 'https://host.example/new'};
     sessionAccess.setCallbackUrlFromToken(data, {callbackUrl: 'https://host.example/new'});
@@ -190,5 +198,25 @@ describe('who may start a forced save or submit a form', () => {
     ['a connection without a user', {docId: 'd'}, false]
   ])('%s', (_name, conn, expected) => {
     expect(sessionAccess.mayStartSave(ctx, conn)).toBe(expected);
+  });
+});
+
+describe('isWopiDocument', () => {
+  test('a row with WOPI entries is a WOPI document', () => {
+    expect(sessionAccess.isWopiDocument(stored([1, 'https://host.example/track'], [2, wopiAuth('token-of-2')]))).toBe(true);
+  });
+
+  test('a row with addresses only is not', () => {
+    expect(sessionAccess.isWopiDocument(stored([1, 'https://host.example/track'], [2, 'https://host.example/track']))).toBe(false);
+  });
+
+  test('the old format counts by its one value', () => {
+    expect(sessionAccess.isWopiDocument(wopiAuth('token'))).toBe(true);
+    expect(sessionAccess.isWopiDocument('https://host.example/track')).toBe(false);
+  });
+
+  test('no row or a broken entry is not', () => {
+    expect(sessionAccess.isWopiDocument(undefined)).toBe(false);
+    expect(sessionAccess.isWopiDocument(constants.CHAR_DELIMITER + 'not json')).toBe(false);
   });
 });
