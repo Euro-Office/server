@@ -1,0 +1,19 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// SPDX-FileCopyrightText: Euro-Office contributors
+
+.about {
+  line-height: 1.5;
+
+  p {
+    margin: 0 0 12px;
+  }
+
+  :global(.about-legal-heading) {
+    font-weight: 600;
+    margin: 16px 0 8px;
+  }
+
+  :global(.about-legal-commits) td {
+    padding: 2px 16px 2px 0;
+  }
+}

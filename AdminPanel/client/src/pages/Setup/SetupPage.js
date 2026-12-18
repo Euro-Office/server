@@ -12,6 +12,7 @@ import Button from '../../components/Button/Button';
 import PasswordInput from '../../components/PasswordInput/PasswordInput';
 import PasswordInputWithRequirements from '../../components/PasswordInputWithRequirements/PasswordInputWithRequirements';
 import {usePasswordValidation} from '../../utils/passwordValidation';
+import LegalNotice from '../../components/LegalNotice/LegalNotice';
 import styles from './styles.module.css';
 
 export default function Setup() {
@@ -119,6 +120,7 @@ export default function Setup() {
             SETUP
           </Button>
         </div>
+        <LegalNotice />
       </div>
     </div>
   );

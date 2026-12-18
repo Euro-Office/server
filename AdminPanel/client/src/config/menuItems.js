@@ -1,7 +1,11 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import WOPISettings from '../pages/WOPISettings/WOPISettings';
 import Expiration from '../pages/Expiration/Expiration';
 import SecuritySettings from '../pages/SecuritySettings/SecuritySettings';
-import EmailConfig from '../pages/NotitifcationConfig/NotificationConfig';
 import FileLimits from '../pages/FileLimits/FileLimits';
 import RequestFiltering from '../pages/RequestFiltering/RequestFiltering';
 import LoggerConfig from '../pages/LoggerConfig/LoggerConfig';
@@ -12,6 +16,7 @@ import AiIntegration from '../pages/AiIntegration';
 import Settings from '../pages/Settings/Settings';
 import Example from '../pages/Example/Example';
 import Forgotten from '../pages/Forgotten/Forgotten';
+import About from '../pages/About/About';
 
 export const menuItems = [
   {key: 'statistics', label: 'Statistics', path: '/statistics', component: Statistics, iconIndex: 1},
@@ -22,10 +27,10 @@ export const menuItems = [
   {key: 'expiration', label: 'Expiration', path: '/expiration', component: Expiration, iconIndex: 6},
   {key: 'request-filtering', label: 'Request Filtering', path: '/request-filtering', component: RequestFiltering, iconIndex: 7},
   {key: 'wopi-settings', label: 'WOPI Settings', path: '/wopi-settings', component: WOPISettings, iconIndex: 8},
-  {key: 'notifications', label: 'Notifications', path: '/notifications', component: EmailConfig, iconIndex: 9},
   {key: 'logger-config', label: 'Logger Config', path: '/logger-config', component: LoggerConfig, iconIndex: 10},
   {key: 'settings', label: 'Settings', path: '/settings', component: Settings, iconIndex: 11},
   {key: 'forgotten', label: 'Forgotten Files', path: '/forgotten', component: Forgotten, iconIndex: 12},
   {key: 'healthcheck', label: 'Health Check', path: '/healthcheck', component: HealthCheck, iconIndex: 13},
-  {key: 'change-password', label: 'Change Password', path: '/change-password', component: ChangePassword, iconIndex: 14}
+  {key: 'change-password', label: 'Change Password', path: '/change-password', component: ChangePassword, iconIndex: 14},
+  {key: 'about', label: 'About', path: '/about', component: About, iconIndex: 9}
 ];

@@ -9,6 +9,7 @@ import {fetchUser} from '../../store/slices/userSlice';
 import {login} from '../../api';
 import PasswordInput from '../../components/PasswordInput/PasswordInput';
 import Button from '../../components/Button/Button';
+import LegalNotice from '../../components/LegalNotice/LegalNotice';
 import styles from './styles.module.css';
 
 export default function Login() {
@@ -48,16 +49,6 @@ export default function Login() {
         <p className={styles.subtitle}>Enter your password to access the admin panel</p>
         <div className={styles.descriptionContainer}>
           <p className={styles.description}>The session is valid for 60 minutes.</p>
-          <p className={styles.description}>
-            Need to reset your password? See{' '}
-            <a
-              href='https://helpcenter.onlyoffice.com/docs/installation/docs-admin-panel.aspx#passwordresetrecovery_block'
-              target='_blank'
-              rel='noopener noreferrer'
-            >
-              password recovery documentation
-            </a>
-          </p>
         </div>
 
         <div className={styles.form}>
@@ -78,6 +69,7 @@ export default function Login() {
             LOGIN
           </Button>
         </div>
+        <LegalNotice />
       </div>
     </div>
   );
