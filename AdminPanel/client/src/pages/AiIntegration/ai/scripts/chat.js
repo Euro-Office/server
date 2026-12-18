@@ -30,9 +30,13 @@
  *
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 (function(window, undefined) {
 	const maxTokens = 16000;
-	let apiKey = '';
 	let interval = null;
 	let tokenTimeot = null;
 	let errTimeout = null;

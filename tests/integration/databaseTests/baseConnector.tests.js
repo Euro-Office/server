@@ -63,6 +63,10 @@ const dbTypes = {
     number: 'INT',
     string: 'VARCHAR(50)'
   },
+  mariadb: {
+    number: 'INT',
+    string: 'VARCHAR(50)'
+  },
   postgres: {
     number: 'INT',
     string: 'VARCHAR(50)'
@@ -100,11 +104,17 @@ const getExpiredCase = ['baseConnector-getExpired()-tester-0', 'baseConnector-ge
 const getCountWithStatusCase = ['baseConnector-getCountWithStatusCase()-tester-0'];
 const upsertCases = {
   insert: 'baseConnector-upsert()-tester-row-inserted',
-  update: 'baseConnector-upsert()-tester-row-updated'
+  update: 'baseConnector-upsert()-tester-row-updated',
+  unchanged: 'baseConnector-upsert()-tester-row-unchanged'
 };
 const updateIfCases = {
   notEmpty: 'baseConnector-updateIf()-tester-not-empty-callback',
   emptyCallback: 'baseConnector-updateIf()-tester-empty-callback'
+};
+const matchedRowsCases = {
+  update: 'baseConnector-matched-rows-update',
+  claimIf: 'baseConnector-matched-rows-claimIf',
+  missing: 'baseConnector-matched-rows-missing'
 };
 const oracleNullHandlingCases = ['baseConnector-oracle-nclob-null-handling', 'baseConnector-oracle-nclob-null-handling-2'];
 
@@ -168,6 +178,15 @@ function executeSql(sql, values = []) {
   });
 }
 
+// last_open_date has one-second precision (MySQL rounds to the nearest second).
+// Start right after a second boundary so that the next few quick writes store the same value.
+async function waitForSecondStart() {
+  const ms = Date.now() % 1000;
+  if (ms > 100) {
+    await new Promise(resolve => setTimeout(resolve, 1000 - ms + 10));
+  }
+}
+
 function createTask(id, callback = '', baseurl = '') {
   const task = new taskResult.TaskResultData();
   task.tenant = ctx.tenant;
@@ -211,6 +230,7 @@ afterAll(async () => {
   const changesIds = Object.values(changesCases);
   const upsertIds = Object.values(upsertCases);
   const updateIfIds = Object.values(updateIfCases);
+  const matchedRowsIds = Object.values(matchedRowsCases);
 
   const tableChangesIds = [...emptyCallbacksCase, ...documentsWithChangesCase, ...changesIds, ...insertIds, largeChangeCase];
   const tableResultIds = [
@@ -220,6 +240,7 @@ afterAll(async () => {
     ...getCountWithStatusCase,
     ...upsertIds,
     ...updateIfIds,
+    ...matchedRowsIds,
     ...oracleNullHandlingCases
   ];
 
@@ -511,6 +532,73 @@ describe('Base database connector', () => {
 
       const expectedUrlChanges = [{id: task.key, baseurl: 'some-updated-url'}];
       expect(updatedRow).toEqual(expectedUrlChanges);
+    });
+
+    test('Row updated with nothing but the user index changing is still an update', async () => {
+      // With matched-row counts, MySQL reports 1 for an ON DUPLICATE KEY UPDATE
+      // that changes nothing, the same as an insert. upsert() always bumps
+      // user_index, so a second call within the same second must still be an update.
+      const task = createTask(upsertCases.unchanged);
+
+      await noRowsExistenceCheck(cfgTableResult, task.key);
+
+      await waitForSecondStart();
+      expect(await baseConnector.upsert(ctx, task)).toEqual({isInsert: true, insertId: 1});
+      expect(await baseConnector.upsert(ctx, task)).toEqual({isInsert: false, insertId: 2});
+      expect(await baseConnector.upsert(ctx, task)).toEqual({isInsert: false, insertId: 3});
+    });
+  });
+
+  // Callers read affectedRows as "the row exists / still matches", for example
+  // receiveTask and every ownership check built on updateIf(). All connectors
+  // must therefore count matched rows, also when the new values equal the old ones.
+  describe('affectedRows counts matched rows', () => {
+    function statusTask(key, status) {
+      const task = new taskResult.TaskResultData();
+      task.tenant = ctx.tenant;
+      task.key = key;
+      task.status = status;
+      task.statusInfo = constants.NO_ERROR;
+      return task;
+    }
+
+    test('update() writing the same values within one second reports the row', async () => {
+      const dayBefore = new Date();
+      dayBefore.setDate(dayBefore.getDate() - 1);
+      const row = createTask(matchedRowsCases.update);
+      row.status = commonDefines.FileStatus.Ok;
+      await insertIntoResultTable(dayBefore, row);
+
+      // A redelivered converter response writes the same status again. When it lands
+      // in the same second, last_open_date (second precision) does not change either.
+      const update = statusTask(matchedRowsCases.update, commonDefines.FileStatus.Ok);
+      await waitForSecondStart();
+      const first = await taskResult.update(ctx, update);
+      const second = await taskResult.update(ctx, update);
+
+      expect(first.affectedRows).toEqual(1);
+      expect(second.affectedRows).toEqual(1);
+    });
+
+    test('claimIf() that keeps the current status reports the row', async () => {
+      const row = createTask(matchedRowsCases.claimIf);
+      row.status = commonDefines.FileStatus.SaveVersion;
+      await insertIntoResultTable(new Date(), row);
+
+      // claimIf() leaves last_open_date alone, so nothing changes at all.
+      const task = statusTask(matchedRowsCases.claimIf, commonDefines.FileStatus.SaveVersion);
+      const mask = statusTask(matchedRowsCases.claimIf, commonDefines.FileStatus.SaveVersion);
+      const result = await taskResult.claimIf(ctx, task, mask);
+
+      expect(result.affectedRows).toEqual(1);
+    });
+
+    test('update() of a missing row still reports 0', async () => {
+      await noRowsExistenceCheck(cfgTableResult, matchedRowsCases.missing);
+
+      const result = await taskResult.update(ctx, statusTask(matchedRowsCases.missing, commonDefines.FileStatus.Ok));
+
+      expect(result.affectedRows).toEqual(0);
     });
   });
 
