@@ -9,6 +9,7 @@ import {fetchUser} from '../../store/slices/userSlice';
 import {login} from '../../api';
 import PasswordInput from '../../components/PasswordInput/PasswordInput';
 import Button from '../../components/Button/Button';
+import LegalNotice from '../../components/LegalNotice/LegalNotice';
 import styles from './styles.module.css';
 
 export default function Login() {
@@ -68,6 +69,7 @@ export default function Login() {
             LOGIN
           </Button>
         </div>
+        <LegalNotice />
       </div>
     </div>
   );

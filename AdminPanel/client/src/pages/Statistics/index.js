@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import {useEffect, useMemo, useState} from 'react';
 import {useQuery} from '@tanstack/react-query';
 import TopBlock from './TopBlock/index';
@@ -8,7 +13,6 @@ import styles from './styles.module.css';
 import {fetchStatistics, fetchConfiguration} from '../../api';
 
 // Constants
-const CRITICAL_COLOR = '#ff0000';
 const CRITICAL_THRESHOLD = 0.1;
 const TIME_PERIODS = ['hour', 'day', 'week', 'month'];
 const TIME_PERIOD_LABELS = ['Last Hour', '24 Hours', 'Week', 'Month'];
@@ -81,40 +85,6 @@ export default function Statistics() {
       <div>Release date: {buildDate}</div>
     </TopBlock>
   );
-
-  // License block (mirrors fillInfo license validity rendering)
-  const licenseBlock = (() => {
-    if (licenseInfo.endDate === null) {
-      return (
-        <TopBlock title='License'>
-          <div>No license</div>
-        </TopBlock>
-      );
-    }
-    const isLimited = licenseInfo.mode & 1 || licenseInfo.mode & 4;
-    const licEnd = new Date(licenseInfo.endDate);
-    const srvDate = new Date(serverInfo.date);
-    const licType = licenseInfo.type;
-    const isInvalid = licType === 2 || licType === 1 || licType === 6 || licType === 11;
-    const isUpdateUnavailable = !isLimited && srvDate > licEnd;
-    const licValidText = isLimited ? 'Valid: ' : 'Updates available: ';
-    const licValidColor = isInvalid || isUpdateUnavailable ? CRITICAL_COLOR : undefined;
-
-    const startDateStr = licenseInfo.startDate ? new Date(licenseInfo.startDate).toLocaleDateString() : '';
-    const isStartCritical = licType === 16 || (licenseInfo.startDate ? new Date(licenseInfo.startDate) > srvDate : false);
-    const trialText = licenseInfo.mode & 1 ? 'Trial' : '';
-
-    return (
-      <TopBlock title='License'>
-        {startDateStr && <div style={isStartCritical ? {color: CRITICAL_COLOR} : undefined}>Start date: {startDateStr}</div>}
-        <div>
-          <span>{licValidText}</span>
-          <span style={licValidColor ? {color: licValidColor} : undefined}>{licEnd.toLocaleDateString()}</span>
-        </div>
-        {trialText && <div>{trialText}</div>}
-      </TopBlock>
-    );
-  })();
 
   // Limits block
   const limitTitle = isUsersModel ? 'Users limit' : 'Connections limit';
@@ -241,7 +211,6 @@ export default function Statistics() {
     <div>
       <div className={styles.topRow}>
         {buildBlock}
-        {licenseBlock}
         {limitsBlock}
       </div>
 
