@@ -172,8 +172,11 @@ function expectCompleted(operationId = 'save-key') {
   expect(row.status_info).toBeLessThan(commonDefines.FINAL_SAVE_PENDING_STATUS_INFO);
   expect(finalSaveMarkers()).toContainEqual(expect.objectContaining({operationId, phase: 'accepted'}));
 }
-function fakeWopiHost({tokenValid = true} = {}) {
+// putFailures: how the next PutFile requests fail, in order: an HTTP status, or
+// 'timeout' for an error without one (as axios reports a timeout or a refused connection).
+function fakeWopiHost({tokenValid = true, putFailures = []} = {}) {
   const host = {locked: true, tokenValid, puts: 0, unlocks: 0};
+  const failures = [...putFailures];
   jest.spyOn(wopiClient, 'parseWopiCallback').mockReturnValue({
     userAuth: {wopiSrc: 'https://wopi.example.test/wopi/files/1', access_token: 'token', mode: 'edit'},
     commonInfo: {lockId: 'lock', fileInfo: {SupportsLocks: true, SupportsUpdate: true, BaseFileName: 'document.docx'}}
@@ -190,6 +193,12 @@ function fakeWopiHost({tokenValid = true} = {}) {
     };
     if ('PUT' === override) {
       host.puts++;
+      const failure = failures.shift();
+      if ('timeout' === failure) {
+        throw Object.assign(new Error('timeout of 1000ms exceeded'), {code: 'ECONNABORTED'});
+      } else if (failure) {
+        reject(failure);
+      }
     } else if ('UNLOCK' === override) {
       host.unlocks++;
     } else {
@@ -607,6 +616,148 @@ describe('final-save retries converge', () => {
     expectCompleted();
   });
 
+  // server#74: a storage read that fails while the callback is built must not
+  // end the save as Corrupted: an integrator that answers {"error":0} to it
+  // would make the server delete the changes it never received.
+  test.each(['listObjects', 'getObject', 'getSignedUrl'])(
+    'a storage %s error while building the callback is retried, not sent as status 3',
+    async method => {
+      storage[method].mockRejectedValueOnce(new Error(`storage ${method} unavailable`));
+
+      await deliver(queued());
+
+      expect(docsCoServer.sendServerRequest).not.toHaveBeenCalled();
+      expect(changesLeft).toBe(true);
+      expect(row.status).toBe(SaveVersion);
+      expect(row.status_info).toBe(12);
+      expect(delayed).toHaveLength(1);
+
+      expect(await drainRetries()).toBe(1);
+      expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+      const outputSfc = docsCoServer.sendServerRequest.mock.calls[0][2];
+      expect(outputSfc.getStatus()).toBe(docsCoServer.c_oAscServerStatus.MustSave);
+      expect(outputSfc.getUrl()).toBe('https://storage.example.test/signed');
+      expectCompleted();
+      expect(changesLeft).toBe(false);
+    }
+  );
+
+  test('a storage outage that outlasts the retries leaves the changes to the next open', async () => {
+    storage.listObjects.mockRejectedValue(new Error('storage unavailable'));
+    // During a shutdown the save holds an entry in the shutdown set.
+    docsCoServer.getIsShutdown.mockReturnValue(true);
+    jest.spyOn(docsCoServer.editorStat, 'removeShutdown').mockResolvedValue(undefined);
+    jest.spyOn(docsCoServer.editorData, 'clearSavedCallbackAccepted');
+    const {infraRetries} = config.get('services.CoAuthoring.callbackBackoffOptions');
+
+    await deliver(queued());
+    expect(await drainRetries({limit: infraRetries + 10})).toBe(infraRetries);
+
+    expect(delayed).toHaveLength(0);
+    expect(errors.filter(line => line.includes('giving up'))).toHaveLength(1);
+    // One error line per attempt: receiveTask's, not a second one from the
+    // callback builder.
+    expect(errors.filter(line => line.includes('receiveTask error'))).toHaveLength(infraRetries + 1);
+    expect(errors.filter(line => line.includes('Error commandSfcCallback'))).toHaveLength(0);
+    expect(docsCoServer.sendServerRequest).not.toHaveBeenCalled();
+    expect(changesLeft).toBe(true);
+    expect(row.status).toBe(SaveVersion);
+    expect(row.status_info).toBe(12);
+    // Giving up releases the save's state, its shutdown entry (only then), and
+    // tells waiting editors the save did not go through.
+    expect(docsCoServer.editorData.clearSavedCallbackAccepted).toHaveBeenCalledWith(expect.anything(), DOC_ID, 'save-key');
+    expect(docsCoServer.editorStat.removeShutdown).toHaveBeenCalledTimes(1);
+    expect(docsCoServer.publish).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({type: commonDefines.c_oPublishType.updateVersion, docId: DOC_ID, success: false})
+    );
+  });
+
+  test.each(['blip', 'outage'])('a storage %s after the UpdateVersion write keeps the changes', async kind => {
+    // The first attempt writes UpdateVersion with its pending marker, then a
+    // Redis read fails: the retry finds the row already changed.
+    docsCoServer.editorData.getForceSave.mockRejectedValueOnce(new Error('redis unavailable'));
+    if (kind === 'blip') {
+      storage.listObjects.mockResolvedValueOnce([]).mockRejectedValueOnce(new Error('storage unavailable'));
+    }
+
+    await deliver(queued());
+    expect(row.status).toBe(UpdateVersion);
+    expect(finalSaveMarkers().at(-1)).toEqual(expect.objectContaining({operationId: 'save-key', phase: 'sending'}));
+    expect(delayed).toHaveLength(1);
+    if (kind === 'outage') {
+      storage.listObjects.mockRejectedValue(new Error('storage unavailable'));
+    }
+
+    // The retry takes its own UpdateVersion row over and fails to read storage.
+    expect(await drainRetries({limit: 1})).toBe(1);
+    expect(docsCoServer.sendServerRequest).not.toHaveBeenCalled();
+    expect(changesLeft).toBe(true);
+    expect(row.status).toBe(UpdateVersion);
+    expect(delayed).toHaveLength(1);
+
+    const {infraRetries} = config.get('services.CoAuthoring.callbackBackoffOptions');
+    await drainRetries({limit: infraRetries + 10});
+    expect(delayed).toHaveLength(0);
+    if (kind === 'blip') {
+      expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+      const outputSfc = docsCoServer.sendServerRequest.mock.calls[0][2];
+      expect(outputSfc.getStatus()).toBe(docsCoServer.c_oAscServerStatus.MustSave);
+      expect(outputSfc.getUrl()).toBe('https://storage.example.test/signed');
+      expectCompleted();
+      expect(changesLeft).toBe(false);
+    } else {
+      // Given up: the row goes back to SaveVersion for the next open to resume.
+      expect(errors.filter(line => line.includes('giving up'))).toHaveLength(1);
+      expect(docsCoServer.sendServerRequest).not.toHaveBeenCalled();
+      expect(changesLeft).toBe(true);
+      expect(row.status).toBe(SaveVersion);
+      expect(row.status_info).toBe(12);
+      expect(docsCoServer.publish).toHaveBeenCalledWith(
+        expect.anything(),
+        expect.objectContaining({type: commonDefines.c_oPublishType.updateVersion, docId: DOC_ID, success: false})
+      );
+    }
+  });
+
+  // Only a tracked final save is retried.  A forcesave keeps reporting the
+  // failure at once, and the session goes on; an encrypted save is answered
+  // synchronously and cannot be retried.
+  test('a storage error while building a forcesave callback is reported once, not retried', async () => {
+    row.status = Ok;
+    row.status_info = constants.NO_ERROR;
+    storage.listObjects.mockRejectedValueOnce(new Error('storage unavailable'));
+
+    const {ack} = await deliver(queued({c: 'sfcm'}));
+
+    expect(ack).toHaveBeenCalledTimes(1);
+    expect(delayed).toHaveLength(0);
+    expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+    const outputSfc = docsCoServer.sendServerRequest.mock.calls[0][2];
+    expect(outputSfc.getStatus()).toBe(docsCoServer.c_oAscServerStatus.CorruptedForce);
+    expect(outputSfc.getUrl()).toBeUndefined();
+    expect(changesLeft).toBe(true);
+    expect(row.status).toBe(Ok);
+  });
+
+  test('a storage error while building an encrypted save callback is answered, not thrown', async () => {
+    row.status = Ok;
+    row.status_info = constants.NO_ERROR;
+    storage.listObjects.mockRejectedValueOnce(new Error('storage unavailable'));
+    docsCoServer.sendServerRequest.mockResolvedValue('{"error":1}');
+    const ctx = new operationContext.Context();
+    ctx.setTenant(tenant);
+
+    const reply = await canvasservice.commandSfcCallback(ctx, command(), false, true);
+
+    expect(reply).toBe('{"error":1}');
+    expect(delayed).toHaveLength(0);
+    expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+    const outputSfc = docsCoServer.sendServerRequest.mock.calls[0][2];
+    expect(outputSfc.getStatus()).toBe(docsCoServer.c_oAscServerStatus.Corrupted);
+    expect(outputSfc.getUrl()).toBeUndefined();
+  });
+
   test('a delivery redelivered after the worker died past the UpdateVersion write completes', async () => {
     row.status = UpdateVersion;
     row.status_info = minute();
@@ -774,6 +925,87 @@ describe('final-save retries converge', () => {
     expect(host.unlocks).toBe(1);
     expect(storage.copyObject).toHaveBeenCalledTimes(1);
     expect(row).toBeNull();
+  });
+
+  test.each([503, 429, 500, 'timeout'])('WOPI: a PutFile that fails with %s is retried and the host gets the file', async failure => {
+    const host = fakeWopiHost({putFailures: [failure]});
+
+    await deliver(queued());
+    expect(delayed).toHaveLength(1);
+    expect(await drainRetries()).toBe(1);
+
+    expect(delayed).toHaveLength(0);
+    expect(host.puts).toBe(2);
+    expect(storage.copyObject).not.toHaveBeenCalled();
+    expectCompleted();
+  });
+
+  test('WOPI: a PutFile that keeps failing stores the forgotten file after the HTTP retry budget', async () => {
+    const {retries} = config.get('services.CoAuthoring.callbackBackoffOptions');
+    const host = fakeWopiHost({putFailures: Array(retries + 1).fill(503)});
+
+    await deliver(queued());
+    expect(await drainRetries()).toBe(retries);
+
+    expect(delayed).toHaveLength(0);
+    expect(host.puts).toBe(retries + 1);
+    expect(host.unlocks).toBe(1);
+    expect(storage.copyObject).toHaveBeenCalledTimes(1);
+    expect(row).toBeNull();
+  });
+
+  test.each([401, 404, 409, 413])('WOPI: a PutFile refused with %s is not retried and stores the forgotten file', async failure => {
+    const host = fakeWopiHost({putFailures: [failure]});
+
+    await deliver(queued());
+    await drainRetries();
+
+    expect(delayed).toHaveLength(0);
+    expect(host.puts).toBe(1);
+    expect(host.unlocks).toBe(1);
+    expect(storage.copyObject).toHaveBeenCalledTimes(1);
+    expect(row).toBeNull();
+  });
+
+  test('WOPI: a failed PutFile logs the file URL, not the stored access token', async () => {
+    const host = fakeWopiHost({putFailures: [503]});
+    // For WOPI the stored callback is the userAuth JSON, access token included.
+    jest
+      .spyOn(sqlBase.UserCallback.prototype, 'getCallbackByUserIndex')
+      .mockReturnValue(JSON.stringify({wopiSrc: 'https://wopi.example.test/wopi/files/1', access_token: 'secret-token'}));
+
+    await deliver(queued());
+    expect(await drainRetries()).toBe(1);
+
+    expect(host.puts).toBe(2);
+    const putError = errors.find(error => error.includes('sendServerRequest error'));
+    expect(putError).toContain('url = https://wopi.example.test/wopi/files/1;');
+    expect(errors.filter(error => error.includes('secret-token'))).toEqual([]);
+  });
+
+  test('WOPI: a PutFile that fails during shutdown is not retried', async () => {
+    const host = fakeWopiHost({putFailures: [503]});
+    jest.spyOn(docsCoServer, 'getIsShutdown').mockReturnValue(true);
+
+    await deliver(queued());
+
+    expect(delayed).toHaveLength(0);
+    expect(host.puts).toBe(1);
+    expect(storage.copyObject).toHaveBeenCalledTimes(1);
+  });
+
+  test.each([503, 'timeout', 401])('wopiClient.putFile answers %s with null unless asked to rethrow', async failure => {
+    const host = fakeWopiHost({putFailures: [failure, failure]});
+    const ctx = new operationContext.Context();
+    ctx.initDefault();
+    const wopiParams = wopiClient.parseWopiCallback(ctx, '');
+    const args = [ctx, wopiParams, null, async () => ({readStream: {}}), 1, 'user', true, false, true];
+
+    // Forcesave and new-file templates keep the old answer.
+    await expect(wopiClient.putFile(...args)).resolves.toBeNull();
+    // The final save asks for the error, so its catch can decide to retry.
+    await expect(wopiClient.putFile(...args, undefined, true)).rejects.toThrow();
+    expect(host.puts).toBe(2);
   });
 
   test.each([

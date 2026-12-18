@@ -815,9 +815,10 @@ function* takeOverAbandonedSave(ctx, docId, row, resumeTask, reloadTask) {
   const ownedHoldMask = {...holdTask, additional: holdMask.additional};
   if (!held && commonDefines.FINAL_SAVE_TAKEOVER_STATUS_INFO === row.status_info) {
     // Taking an interrupted hold over writes the values the row already has
-    // (the open's upsert set last_open_date in the same second), which MySQL
-    // and MariaDB report as 0 rows: they count changed rows, not matched ones.
-    // Tell an unchanged hold from a row that changed meanwhile.
+    // (the open's upsert set last_open_date in the same second). MySQL and
+    // MariaDB count only changed rows unless FOUND_ROWS is on (the connector
+    // turns it on). Keep this re-check as a safety net in case it is off:
+    // tell an unchanged hold from a row that changed meanwhile.
     const selectRes = yield taskResult.select(ctx, docId);
     held = selectRes.length > 0 && taskResultMatchesMask(selectRes[0], ownedHoldMask);
   }
@@ -2124,6 +2125,16 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
           outputSfc.setUrl(url);
           outputSfc.setExtName(pathModule.extname(savePathDoc));
         } catch (e) {
+          if (tracked) {
+            // Reading the conversion result from storage failed, and the
+            // callback was not sent yet.  Retry like any infrastructure failure
+            // (receiveTask, which logs the error) instead of sending Corrupted
+            // without a URL: an integrator that accepts that callback would
+            // have the changes deleted without ever getting the file
+            // (server#74).  If the retries run out, the save is abandoned with
+            // its changes kept.
+            throw e;
+          }
           ctx.logger.error('Error commandSfcCallback:', e);
         }
         if (outputSfc.getUrl() && outputSfc.getUsers().length > 0) {
@@ -2224,7 +2235,10 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
               try {
                 if (wopiParams) {
                   if (outputSfc.getUrl()) {
-                    replyStr = yield processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, !notModified, false, true);
+                    // A failed PutFile is thrown into the catch below, so 429, 5xx and
+                    // timeouts are retried like a normal callback; 401, 409 and other
+                    // refusals still go to the forgotten file.
+                    replyStr = yield processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, !notModified, false, true, true);
                   } else {
                     replyStr = JSON.stringify({error: 1, descr: 'wopi: no file'});
                   }
@@ -2232,7 +2246,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
                   replyStr = yield docsCoServer.sendServerRequest(ctx, uri, outputSfc, checkAndFixAuthorizationLength);
                 }
               } catch (err) {
-                ctx.logger.error('sendServerRequest error: url = %s;data = %j', uri, outputSfc, err);
+                // For WOPI, uri is the stored userAuth JSON with the access token: log only wopiSrc.
+                const logUri = wopiParams ? wopiParams.userAuth?.wopiSrc : uri;
+                ctx.logger.error('sendServerRequest error: url = %s;data = %j', logUri, outputSfc, err);
                 const retryHttpStatus = new MultiRange(tenCallbackBackoffOptions.httpStatus);
                 if (!isEncrypted && !docsCoServer.getIsShutdown() && (!err.statusCode || retryHttpStatus.has(err.statusCode.toString()))) {
                   // Count only HTTP attempts here: infrastructure retries must
@@ -2402,8 +2418,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
         // A restore of the values the row already has (it is SaveVersion and
         // no marker is added: a retry without a callback, editors present, no
         // `additional` column) changes nothing if an open refreshed
-        // last_open_date in the same second, and MySQL and MariaDB report that
-        // as 0 rows: they count changed rows, not matched ones.
+        // last_open_date in the same second. MySQL and MariaDB count only
+        // changed rows unless FOUND_ROWS is on (the connector turns it on).
+        // Keep this re-check as a safety net in case it is off.
         const unchanged =
           currentRes.length > 0 &&
           !updateIfTask.additional &&
@@ -2575,7 +2592,11 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
   ctx.logger.debug('End commandSfcCallback');
   return replyStr;
 });
-function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, isModifiedByUser, isAutosave, isExitSave) {
+/**
+ * @param {boolean} [optRethrow] - Throw a failed PutFile so the caller can retry it, instead of
+ *   answering {"error": 1}
+ */
+function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, isModifiedByUser, isAutosave, isExitSave, optRethrow) {
   let res = '{"error": 1}';
   const metadata = yield storage.headObject(ctx, savePathDoc);
   const streamFactory = () => storage.createReadStream(ctx, savePathDoc);
@@ -2588,7 +2609,9 @@ function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChange
     userLastChangeId,
     isModifiedByUser,
     isAutosave,
-    isExitSave
+    isExitSave,
+    undefined,
+    optRethrow
   );
   if (postRes) {
     res = '{"error": 0}';
@@ -3151,25 +3174,174 @@ exports.downloadFile = function (req, res) {
     }
   });
 };
+// A failed start (the database, Redis or the queue) is retried like the close
+// (DocsCoServer getCloseSaveRetryDelay): nothing else picks up a SaveVersion row
+// but the next open. A failed publish goes, on the retry, into the queue's
+// reconnect buffer once the broker connection is gone (addTaskStore).
+// The retries run in the background: the caller gets the first attempt's
+// outcome as before, so that GC, which starts the saves one document after
+// another, is not held up by an outage.
 exports.saveFromChanges = function (ctx, docId, statusInfo, optFormat, opt_userId, opt_userIndex, opt_userLcid, opt_queue, opt_initShardKey) {
+  // A task that was published, or is still waiting for its confirm, is not published again by a retry.
+  // A task whose publish failed is published again as it is (task), with its save key: the broker may
+  // have it already (the connection dropped before the confirm), and the converter's result is matched
+  // to its save by that key (commandSfcCallback). A new task would make a second save.
+  const saveState = {published: false, publishing: null, task: null, shutdownAdded: false, otherSavePending: false};
+  // GC (and changes2forgotten) pass a queue of their own, and GC closes its queue after each run.
+  // A queue that lost its connection keeps a publish in memory and reports success, so a save task
+  // published on GC's queue during a RabbitMQ restart is lost when GC closes it, with no error and
+  // no retry. Every attempt publishes on this process's own queue, which reconnects and sends what
+  // it kept; a process without one (changes2forgotten) uses the caller's.
+  const saveQueue = docsCoServer.getTaskQueue() || opt_queue;
+  const startWith = startCtx => () =>
+    startSaveFromChanges(startCtx, docId, statusInfo, optFormat, opt_userId, opt_userIndex, opt_userLcid, saveQueue, opt_initShardKey, saveState);
   return co(function* () {
     try {
-      let startDate = null;
-      if (clientStatsD) {
-        startDate = new Date();
+      yield* startWith(ctx)();
+    } catch (e) {
+      // The retries outlive the caller, so they do not use what the caller may change. The context
+      // is copied now, while the caller still waits for this document: GC keeps one context for its
+      // whole batch and moves it to the next document (or tenant), and the queued task carries the
+      // context it is given.
+      try {
+        const retryCtx = copyContext(ctx);
+        retrySaveFromChanges(retryCtx, docId, startWith(retryCtx), saveState, e);
+      } catch (err) {
+        ctx.logger.error('Error saveFromChanges, no retry:', e, err);
       }
-      ctx.logger.debug('Start saveFromChanges');
-      //we do a select, because during the timeout the information could change
-      const selectRes = yield taskResult.select(ctx, docId);
-      const row = selectRes.length > 0 ? selectRes[0] : null;
-      if (row && row.status == commonDefines.FileStatus.SaveVersion && row.status_info == statusInfo) {
-        if (null == optFormat) {
-          optFormat = changeFormatByOrigin(ctx, row, constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML);
+    }
+  });
+};
+function copyContext(ctx) {
+  const copy = new operationContext.Context();
+  copy.initFromPubSub({ctx: ctx.toJSON()});
+  copy.config = ctx.config;
+  copy.secret = ctx.secret;
+  copy.license = ctx.license;
+  return copy;
+}
+// The first attempt waits this long for the queue to confirm the save task. A
+// confirm that does not come (the broker is unreachable but the connection is
+// not closed yet) is then waited for in the background, until the AMQP
+// heartbeat drops the connection: the publish fails, and the retry publishes
+// the task again, into the reconnect buffer.
+const SAVE_TASK_CONFIRM_TIMEOUT_MS = 10000;
+exports.SAVE_TASK_CONFIRM_TIMEOUT_MS = SAVE_TASK_CONFIRM_TIMEOUT_MS;
+// The background wait for that confirm ends after this long, for a connection
+// that nothing drops (no heartbeat): the retry then publishes the same task
+// again. Longer than a dropped connection takes to notice with RabbitMQ's
+// default heartbeat, so that the usual case still waits for it. A second copy
+// carries the same save key: its result is taken as a redelivery of the first.
+const SAVE_TASK_CONFIRM_MAX_WAIT_MS = 5 * 60 * 1000;
+exports.SAVE_TASK_CONFIRM_MAX_WAIT_MS = SAVE_TASK_CONFIRM_MAX_WAIT_MS;
+function settlesWithin(promise, ms) {
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  return Promise.race([
+    promise.then(
+      () => true,
+      () => true
+    ),
+    timeout
+  ]).finally(() => clearTimeout(timer));
+}
+// The shutdown entry this save added before a publish that did not go out (the
+// retry stopped or gave up): no result of this save will remove it (see
+// releaseShutdownEntry), and a shutdown would wait for it until its own timeout.
+function* releaseUnpublishedShutdownEntry(ctx, docId, saveState) {
+  if (!saveState.shutdownAdded || saveState.otherSavePending) {
+    // a newer save holds the row: its result removes the entry
+    return;
+  }
+  try {
+    yield docsCoServer.editorStat.removeShutdown(redisKeyShutdown, docId);
+    saveState.shutdownAdded = false;
+  } catch (err) {
+    ctx.logger.error('saveFromChanges: could not release the shutdown entry:', err);
+  }
+}
+function waitForSaveTaskConfirm(publishing) {
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`save task not confirmed by the queue within ${SAVE_TASK_CONFIRM_TIMEOUT_MS} ms`);
+      err.code = 'SAVE_TASK_CONFIRM_TIMEOUT';
+      reject(err);
+    }, SAVE_TASK_CONFIRM_TIMEOUT_MS);
+  });
+  return Promise.race([publishing, timeout]).finally(() => clearTimeout(timer));
+}
+function retrySaveFromChanges(ctx, docId, start, saveState, firstError) {
+  return co(function* () {
+    let error = firstError;
+    let failed = 0;
+    for (let attempt = 2; ; ++attempt) {
+      // The attempts are numbered in all the lines alike; a wait for a late confirm is one of them.
+      const lastAttempt = attempt - 1;
+      if ('SAVE_TASK_CONFIRM_TIMEOUT' === error.code && saveState.publishing) {
+        // Not a failure: the publish can still be confirmed. A failed attempt
+        // would raise the next wait, which then starts only after the
+        // connection drops (heartbeat) and is back.
+        ctx.logger.warn('saveFromChanges is waiting for the queue to confirm the save task (attempt %d):', lastAttempt, error);
+        if (!(yield settlesWithin(saveState.publishing, SAVE_TASK_CONFIRM_MAX_WAIT_MS))) {
+          // Nothing dropped the connection: this wait is a failed attempt, and the next one publishes the same task again.
+          saveState.publishing = null;
+          error = new Error(`save task still not confirmed by the queue after ${SAVE_TASK_CONFIRM_MAX_WAIT_MS} ms more`);
+          continue;
         }
-        if (opt_initShardKey) {
-          ctx.setShardKey(sqlBase.DocumentAdditional.prototype.getShardKey(row.additional));
-          ctx.setWopiSrc(sqlBase.DocumentAdditional.prototype.getWopiSrc(row.additional));
+      } else {
+        ++failed;
+        if (failed >= docsCoServer.CLOSE_SAVE_RETRY_MAX_ATTEMPTS) {
+          ctx.logger.error('Error saveFromChanges, giving up after %d attempts:', lastAttempt, error);
+          yield* releaseUnpublishedShutdownEntry(ctx, docId, saveState);
+          return;
         }
+        const delay = docsCoServer.getCloseSaveRetryDelay(failed);
+        ctx.logger.warn('Error saveFromChanges, attempt %d, next in %d ms:', lastAttempt, delay, error);
+        yield utils.sleep(delay);
+      }
+      try {
+        const started = yield* start();
+        if (started) {
+          ctx.logger.info('saveFromChanges done on attempt %d', attempt);
+        } else {
+          ctx.logger.info('saveFromChanges retry stopped on attempt %d: the save is no longer pending', attempt);
+          yield* releaseUnpublishedShutdownEntry(ctx, docId, saveState);
+        }
+        return;
+      } catch (e) {
+        error = e;
+      }
+    }
+  }).catch(err => ctx.logger.error('Error saveFromChanges retry:', err));
+}
+/**
+ * @returns {boolean} false if the row is no longer this save's (nothing was published)
+ */
+function* startSaveFromChanges(ctx, docId, statusInfo, optFormat, opt_userId, opt_userIndex, opt_userLcid, opt_queue, opt_initShardKey, saveState) {
+  let startDate = null;
+  if (clientStatsD) {
+    startDate = new Date();
+  }
+  ctx.logger.debug('Start saveFromChanges');
+  if (!saveState.published && !saveState.publishing) {
+    //we do a select, because during the timeout the information could change
+    const selectRes = yield taskResult.select(ctx, docId);
+    const row = selectRes.length > 0 ? selectRes[0] : null;
+    if (row && row.status == commonDefines.FileStatus.SaveVersion && row.status_info == statusInfo) {
+      if (null == optFormat) {
+        optFormat = changeFormatByOrigin(ctx, row, constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML);
+      }
+      if (opt_initShardKey) {
+        ctx.setShardKey(sqlBase.DocumentAdditional.prototype.getShardKey(row.additional));
+        ctx.setWopiSrc(sqlBase.DocumentAdditional.prototype.getWopiSrc(row.additional));
+      }
+      if (saveState.task) {
+        // the retry's own context (the first attempt's can describe another document by now)
+        saveState.task.setCtx(ctx);
+      } else {
         const cmd = new commonDefines.InputCommand();
         cmd.setCommand('sfc');
         cmd.setDocId(docId);
@@ -3188,24 +3360,44 @@ exports.saveFromChanges = function (ctx, docId, statusInfo, optFormat, opt_userI
         yield* addRandomKeyTaskCmd(ctx, cmd);
         const queueData = getSaveTask(ctx, cmd);
         queueData.setFromChanges(true);
-        yield* docsCoServer.addTask(queueData, constants.QUEUE_PRIORITY_NORMAL, opt_queue);
-        if (docsCoServer.getIsShutdown()) {
-          yield docsCoServer.editorStat.addShutdown(redisKeyShutdown, docId);
-        }
-        ctx.logger.debug('AddTask saveFromChanges');
-      } else {
-        if (row) {
-          ctx.logger.debug('saveFromChanges status mismatch: row: %d; %d; expected: %d', row.status, row.status_info, statusInfo);
-        }
+        saveState.task = queueData;
       }
-      if (clientStatsD) {
-        clientStatsD.timing('coauth.saveFromChanges', new Date() - startDate);
+      // Before the publish, so that a shutdown waits for this save even when the confirm is slow.
+      if (docsCoServer.getIsShutdown() && !saveState.shutdownAdded) {
+        yield docsCoServer.editorStat.addShutdown(redisKeyShutdown, docId);
+        saveState.shutdownAdded = true;
       }
-    } catch (e) {
-      ctx.logger.error('Error saveFromChanges:', e);
+      saveState.publishing = co(docsCoServer.addTask(saveState.task, constants.QUEUE_PRIORITY_NORMAL, opt_queue));
+      // its failure is taken below, or by the retry that waits for it
+      saveState.publishing.catch(() => {});
+    } else {
+      if (row) {
+        ctx.logger.debug('saveFromChanges status mismatch: row: %d; %d; expected: %d', row.status, row.status_info, statusInfo);
+      }
+      // a newer save holds the row: its result releases the document's shutdown entry
+      saveState.otherSavePending = !!row && row.status == commonDefines.FileStatus.SaveVersion;
+      return false;
     }
-  });
-};
+  }
+  if (!saveState.published) {
+    try {
+      yield waitForSaveTaskConfirm(saveState.publishing);
+    } catch (err) {
+      if ('SAVE_TASK_CONFIRM_TIMEOUT' !== err.code) {
+        // not published: the retry publishes the task again
+        saveState.publishing = null;
+      }
+      throw err;
+    }
+    saveState.publishing = null;
+    saveState.published = true;
+  }
+  ctx.logger.debug('AddTask saveFromChanges');
+  if (clientStatsD) {
+    clientStatsD.timing('coauth.saveFromChanges', new Date() - startDate);
+  }
+  return true;
+}
 
 async function processWopiSaveAs(ctx, cmd) {
   let res;

@@ -1383,38 +1383,56 @@ function* ExecuteTask(ctx, task) {
   ctx.logger.info('End Task');
   return resData;
 }
-function ackTask(ctx, res, task, ack) {
+// The task is acknowledged only after the broker confirmed its response.  If
+// the response cannot be sent, nack gives the task back to the broker, which
+// delivers it again, so the result is not lost (the task is converted again).
+// That delivery counts against maxRedeliveredCount like any other: past it,
+// DocService gets an error response instead of a second result.
+// Without nack (ActiveMQ), the task is acknowledged anyway, as before, after
+// waiting up to CHANNEL_WAIT for a closed response channel.
+function ackTask(ctx, res, task, ack, nack) {
   return co(function* () {
+    let isSent = true;
     try {
       if (!res) {
         res = createErrorResponse(ctx, task);
       }
       if (res) {
-        yield queue.addResponse(res);
-        ctx.logger.info('ackTask addResponse');
+        try {
+          yield queue.addResponse(res, true, true);
+          ctx.logger.info('ackTask addResponse');
+        } catch (err) {
+          isSent = false;
+          ctx.logger.error('ackTask addResponse', err);
+        }
       }
     } catch (err) {
       ctx.logger.error('ackTask', err);
     } finally {
-      ack();
-      ctx.logger.info('ackTask ack');
+      if (!isSent && nack) {
+        nack();
+        ctx.logger.warn('ackTask nack: the response was not sent, the task goes back to the queue');
+      } else {
+        ack();
+        ctx.logger.info('ackTask ack');
+      }
     }
   });
 }
-function receiveTaskSetTimeout(ctx, task, ack, outParams) {
+function receiveTaskSetTimeout(ctx, task, ack, nack, outParams) {
   //add DownloadTimeout to upload results
   const delay = task.getVisibilityTimeout() * 1000 + ms(cfgDownloadTimeout.wholeCycle);
   return setTimeout(() => {
     return co(function* () {
       outParams.isAck = true;
       ctx.logger.error('receiveTask timeout %d', delay);
-      yield ackTask(ctx, null, task, ack);
+      yield ackTask(ctx, null, task, ack, nack);
       yield queue.closeOrWait();
       process.exit(1);
     });
   }, delay);
 }
-function receiveTask(data, ack) {
+function receiveTask(data, ack, nack) {
   return co(function* () {
     let res = null;
     let task = null;
@@ -1426,7 +1444,7 @@ function receiveTask(data, ack) {
       if (task) {
         ctx.initFromTaskQueueData(task);
         yield ctx.initTenantCache();
-        timeoutId = receiveTaskSetTimeout(ctx, task, ack, outParams);
+        timeoutId = receiveTaskSetTimeout(ctx, task, ack, nack, outParams);
         res = yield* ExecuteTask(ctx, task);
       }
     } catch (err) {
@@ -1434,7 +1452,7 @@ function receiveTask(data, ack) {
     } finally {
       clearTimeout(timeoutId);
       if (!outParams.isAck) {
-        yield ackTask(ctx, res, task, ack);
+        yield ackTask(ctx, res, task, ack, nack);
       }
     }
   });

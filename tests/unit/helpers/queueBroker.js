@@ -13,21 +13,30 @@ function channel() {
     bindQueue: jest.fn(),
     sendToQueue: jest.fn(),
     add_credit: jest.fn(),
-    send: jest.fn()
+    send: jest.fn(),
+    prefetch: jest.fn()
   });
 }
 
-function rabbit(core) {
+// With confirm, a publish on a confirm channel is confirmed at once, as the
+// broker does when it accepts the message.
+function rabbit(core, {confirm = false} = {}) {
   const channels = [];
   const consumers = new Map();
+  const connections = [];
   let disconnect;
   jest.spyOn(core, 'connetPromise').mockImplementation(async callback => {
     disconnect = callback;
-    return {};
+    const connection = {close: jest.fn()};
+    connections.push(connection);
+    return connection;
   });
   for (const method of ['createChannelPromise', 'createConfirmChannelPromise']) {
     jest.spyOn(core, method).mockImplementation(async () => {
       const result = channel();
+      if (confirm && method === 'createConfirmChannelPromise') {
+        result.sendToQueue.mockImplementation((_queue, _content, _options, callback) => callback?.(null));
+      }
       channels.push(result);
       return result;
     });
@@ -39,6 +48,8 @@ function rabbit(core) {
   });
   return {
     channels,
+    connections,
+    consumers,
     disconnect: () => disconnect(),
     deliver: (source, data = '{}') => {
       const message = {content: Buffer.from(data)};
