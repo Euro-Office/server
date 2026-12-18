@@ -51,8 +51,12 @@ const tenantManager = require('./../../Common/sources/tenantManager');
 const cfgTokenInboxHeader = config.get('services.CoAuthoring.token.inbox.header');
 const cfgTokenInboxPrefix = config.get('services.CoAuthoring.token.inbox.prefix');
 const cfgTokenVerifyOptions = config.util.cloneDeep(config.get('services.CoAuthoring.token.verifyOptions'));
-const cfgTokenPurposeCheck = config.get('services.CoAuthoring.token.purposeCheck');
-const cfgTokenRequireOperationForUnsignedSource = config.get('services.CoAuthoring.token.requireOperationForUnsignedSource');
+const cfgTokenPurposeCheck = config.has('services.CoAuthoring.token.purposeCheck')
+  ? config.get('services.CoAuthoring.token.purposeCheck')
+  : 'validate';
+const cfgTokenRequireOperationForUnsignedSource = config.has('services.CoAuthoring.token.requireOperationForUnsignedSource')
+  ? config.get('services.CoAuthoring.token.requireOperationForUnsignedSource')
+  : true;
 
 // Reject browser/session token shapes on converter and command: Browser and Inbox share secret.inbox, so they verify identically. Docbuilder has a closed field set of its own instead.
 function validateJwtPayloadForOperation(decoded) {
