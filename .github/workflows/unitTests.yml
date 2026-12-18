@@ -13,6 +13,21 @@ on:
       - '.github/workflows/unitTests.yml'
       - '!tests/integration/**'
       - 'tests/integration/rabbitmq/**'
+  pull_request:
+    branches:
+      - '**'
+    paths:
+      - '**.js'
+      - '**/package.json'
+      - '**/npm-shrinkwrap.json'
+      - '.github/workflows/unitTests.yml'
+      - '!tests/integration/**'
+      - 'tests/integration/rabbitmq/**'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   unit-tests:
     name: Service unit tests
