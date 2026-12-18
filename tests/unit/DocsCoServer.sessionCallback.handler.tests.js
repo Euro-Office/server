@@ -238,4 +238,24 @@ describe('a reconnect takes back only the callback of its own session', () => {
     expect(refused(conn)).toBe(true);
   });
 
+  test('a version history view stores no callback address from the client', async () => {
+    const open = stopAtOpen([]);
+    const payload = {key: docId, url: 'https://host.example/version.docx', version: '1'};
+    const jwtOpen = await jwtService.signToken(ctx, constants.JWT_PURPOSE_BROWSER_OPEN, payload, 'HS256', 60);
+    const {send} = await connect(undefined);
+
+    await send({
+      type: 'auth',
+      token: 'x',
+      jwtOpen,
+      docid: docId,
+      documentCallbackUrl: 'https://client.example/track',
+      user: {id: 'u1', username: 'Editor'},
+      openCmd: {id: docId, format: 'docx'}
+    });
+
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open.mock.calls[0][1]).toBe(docId);
+    expect(open.mock.calls[0][3]).toBeUndefined();
+  });
 });
