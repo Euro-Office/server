@@ -78,12 +78,12 @@ const ctx = {tenant: 'localhost', getCfg: (_key, fallback) => fallback, logger: 
 const docId = 'session-access-handler-doc';
 const startupTimers = [];
 
-async function connect(user) {
+async function connect(user, query = {}) {
   const handlers = {};
   const conn = {
     docId,
     id: `conn-${Math.random()}`,
-    handshake: {query: {}, url: `/doc/${docId}/c/`, auth: {}},
+    handshake: {query, url: `/doc/${docId}/c/`, auth: {}},
     request: {headers: {host: 'localhost'}},
     permissions: {edit: true},
     user,
@@ -243,10 +243,89 @@ describe('the connection handler keeps a connection within the rights of its fir
     expect(open).not.toHaveBeenCalled();
     expect(sent(conn)).toContainEqual({
       type: 'disconnectReason',
+      code: constants.RESTORE_CODE,
+      description: constants.RESTORE
+    });
+    expect(conn.disconnect).toHaveBeenCalledWith(true);
+  });
+
+  test('a refused reconnect to a WOPI document gets the code for an expired session', async () => {
+    // the row was created again: index 1 is now another user's
+    // a WOPI editor reloads over the connection, which the refusal closes
+    const row = {
+      callback:
+        constants.CHAR_DELIMITER +
+        JSON.stringify({userIndex: 1, callback: JSON.stringify({wopiSrc: 'https://wopi.example/files/1', access_token: 'other'})})
+    };
+    jest.spyOn(taskResult, 'select').mockResolvedValue([row]);
+    jest.spyOn(tenantManager, 'getTenantLicense').mockResolvedValue([{}, {}]);
+    jest.spyOn(utils, 'checkHostFilter').mockImplementation(function* () {
+      return yield Promise.resolve(0);
+    });
+    const open = jest.spyOn(canvasService, 'commandOpenStartPromise').mockRejectedValue(new Error('stop here'));
+    const jwtSession = await docsCoServer.fillJwtByConnection(ctx, {
+      docId,
+      permissions: {edit: true},
+      user: {...viewer, view: false},
+      sessionTimeConnect: 1,
+      callbackHash: sessionAccess.hashCallback('https://host.example/track?u=own')
+    });
+    const {conn, send} = await connect(undefined);
+
+    await send({
+      type: 'auth',
+      token: 'x',
+      jwtSession,
+      docid: docId,
+      documentCallbackUrl: 'https://host.example/track?u=own',
+      mode: 'edit',
+      permissions: {edit: true},
+      user: {id: 'u1', username: 'Viewer'},
+      openCmd: {id: docId, format: 'docx'}
+    });
+
+    expect(open).not.toHaveBeenCalled();
+    expect(sent(conn)).toContainEqual({
+      type: 'disconnectReason',
       code: constants.SESSION_ABSOLUTE_CODE,
       description: constants.SESSION_ABSOLUTE_REASON
     });
     expect(conn.disconnect).toHaveBeenCalledWith(true);
+  });
+
+  test('a refused reconnect of a WOPI client gets the code for an expired session without a document row', async () => {
+    jest.spyOn(taskResult, 'select').mockResolvedValue([]);
+    jest.spyOn(tenantManager, 'getTenantLicense').mockResolvedValue([{}, {}]);
+    jest.spyOn(utils, 'checkHostFilter').mockImplementation(function* () {
+      return yield Promise.resolve(0);
+    });
+    const open = jest.spyOn(canvasService, 'commandOpenStartPromise').mockRejectedValue(new Error('stop here'));
+    const jwtSession = await docsCoServer.fillJwtByConnection(ctx, {
+      docId,
+      permissions: {edit: true},
+      user: {...viewer, view: false},
+      sessionTimeConnect: 1,
+      callbackHash: sessionAccess.hashCallback('https://host.example/track?u=own')
+    });
+    const {conn, send} = await connect(undefined, {[constants.SHARD_KEY_WOPI_NAME]: 'https://wopi.example/files/1'});
+
+    await send({
+      type: 'auth',
+      token: 'x',
+      jwtSession,
+      docid: docId,
+      mode: 'edit',
+      permissions: {edit: true},
+      user: {id: 'u1', username: 'Viewer'},
+      openCmd: {id: docId, format: 'docx'}
+    });
+
+    expect(open).not.toHaveBeenCalled();
+    expect(sent(conn)).toContainEqual({
+      type: 'disconnectReason',
+      code: constants.SESSION_ABSOLUTE_CODE,
+      description: constants.SESSION_ABSOLUTE_REASON
+    });
   });
 
   test('a version history view stores no callback address from the client', async () => {

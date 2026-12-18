@@ -115,8 +115,12 @@ function restoreCallbackUrl(ctx, data, row) {
   const expected = sessionAuthMessages.get(data);
   delete data.documentCallbackUrl;
   if (expected === hashCallback(undefined)) {
-    //the user opened the document without a callback
-    return true;
+    //the user opened the document without a callback, so an entry under its index is another user's
+    const res = !findStoredCallbackUrl(row?.callback, data.user?.indexUser);
+    if (!res) {
+      ctx.logger.warn('restoreCallbackUrl: a callback is stored under the index of a session without one, userIndex = %s', data.user?.indexUser);
+    }
+    return res;
   }
   const callback = findStoredCallbackUrl(row?.callback, data.user?.indexUser);
   const res = 'string' === typeof expected && hashCallback(callback) === expected;
@@ -144,4 +148,31 @@ function mayStartSave(ctx, conn) {
   return res;
 }
 
-module.exports = {hashCallback, getSessionAccess, setCallbackUrlFromToken, findStoredCallbackUrl, restoreCallbackUrl, mayStartSave};
+/**
+ * Whether the stored callbacks of a document are WOPI entries, which hold the
+ * WOPI parameters as JSON instead of an address.
+ * @param {string} [callbacksStr] - callback column of the document row
+ * @returns {boolean} true when an entry is a WOPI one
+ */
+function isWopiDocument(callbacksStr) {
+  if (!callbacksStr || 'string' !== typeof callbacksStr) {
+    return false;
+  }
+  const start = callbacksStr.indexOf(constants.CHAR_DELIMITER);
+  if (-1 === start) {
+    return callbacksStr.startsWith('{');
+  }
+  return callbacksStr
+    .substring(start + 1)
+    .split(constants.CHAR_DELIMITER)
+    .some(entryStr => {
+      try {
+        const callback = JSON.parse(entryStr).callback;
+        return 'string' === typeof callback && callback.startsWith('{');
+      } catch (_err) {
+        return false;
+      }
+    });
+}
+
+module.exports = {hashCallback, getSessionAccess, setCallbackUrlFromToken, findStoredCallbackUrl, restoreCallbackUrl, isWopiDocument, mayStartSave};
