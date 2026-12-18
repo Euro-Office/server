@@ -50,7 +50,7 @@ const commonDefines = require('./../../Common/sources/commondefines');
 const cfgMaxDownloadBytes = config.get('FileConverter.converter.maxDownloadBytes');
 const cfgWopiPrivateKey = config.get('wopi.privateKey');
 const cfgWopiPrivateKeyOld = config.get('wopi.privateKeyOld');
-const cfgWopiSendAuthorizationHeader = config.get('wopi.sendAuthorizationHeader');
+const cfgWopiSendAuthorizationHeader = config.has('wopi.sendAuthorizationHeader') ? config.get('wopi.sendAuthorizationHeader') : false;
 
 const cryptoSign = util.promisify(crypto.sign);
 
