@@ -17,14 +17,39 @@ on:
       - '.github/workflows/mysqlDatabaseTests.yml'
       - '**/package.json'
       - '**/npm-shrinkwrap.json'
+  pull_request:
+    branches:
+      - '**'
+    paths:
+      - 'tests/integration/databaseTests/**'
+      - 'DocService/sources/databaseConnectors/baseConnector.js'
+      - 'DocService/sources/databaseConnectors/mysqlConnector.js'
+      - 'DocService/sources/canvasservice.js'
+      - 'DocService/sources/DocsCoServer.js'
+      - 'DocService/sources/taskresult.js'
+      - 'DocService/sources/wopiClient.js'
+      - '.github/workflows/mysqlDatabaseTests.yml'
+      - '**/package.json'
+      - '**/npm-shrinkwrap.json'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   mysql-tests:
-    name: MYSQL
+    name: ${{ matrix.name }}
     runs-on: ${{ github.event.repository.private && 'self-hosted' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: MYSQL, type: mysql, image: 'mysql:latest', admin: mysqladmin, client: mysql}
+          - {name: MariaDB, type: mariadb, image: 'mariadb:latest', admin: mariadb-admin, client: mariadb}
 
     steps:
       - name: Run Mysql DB docker container
-        run: docker run --name ci_mysql -p 8080:3306 -p 8081:33060 -e MYSQL_HOST=127.0.0.1 -e MYSQL_ROOT_PASSWORD=onlyoffice -e MYSQL_DATABASE=onlyoffice -d mysql:latest
+        run: docker run --name ci_mysql -p 8080:3306 -p 8081:33060 -e MYSQL_HOST=127.0.0.1 -e MYSQL_ROOT_PASSWORD=onlyoffice -e MYSQL_DATABASE=onlyoffice -d ${{ matrix.image }}
 
       - name: Check out repository code
         uses: actions/checkout@v3
@@ -47,15 +72,15 @@ jobs:
 
       - name: Creating service DB configuration
         run: |
-          echo '{"services": {"CoAuthoring": {"sql": {"type": "mysql", "dbHost": "127.0.0.1", "dbPort": "8080", "dbUser": "root", "dbPass": "onlyoffice"}}}}' >> Common/config/local.json
+          echo '{"services": {"CoAuthoring": {"sql": {"type": "${{ matrix.type }}", "dbHost": "127.0.0.1", "dbPort": "8080", "dbUser": "root", "dbPass": "onlyoffice"}}}}' >> Common/config/local.json
 
-      - name: Wait for MySQL to be ready
+      - name: Wait for the database to be ready
         run: |
-          docker exec -e MYSQL_PWD=onlyoffice ci_mysql sh -c 'until mysqladmin ping -uroot --silent; do sleep 1; done'
+          docker exec -e MYSQL_PWD=onlyoffice ci_mysql sh -c 'until ${{ matrix.admin }} ping -uroot --silent; do sleep 1; done'
 
       - name: Creating schema
         run: |
-          docker exec -i -e MYSQL_PWD=onlyoffice ci_mysql mysql -uroot -D onlyoffice < schema/mysql/createdb.sql
+          docker exec -i -e MYSQL_PWD=onlyoffice ci_mysql ${{ matrix.client }} -uroot -D onlyoffice < schema/mysql/createdb.sql
 
       - name: Run Jest
         run: npm run "integration database tests"

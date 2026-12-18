@@ -17,6 +17,25 @@ on:
       - '**/package.json'
       - '**/npm-shrinkwrap.json'
       - '.github/workflows/mssqlDatabaseTests.yml'
+  pull_request:
+    branches:
+      - '**'
+    paths:
+      - 'tests/integration/databaseTests/**'
+      - 'DocService/sources/databaseConnectors/baseConnector.js'
+      - 'DocService/sources/databaseConnectors/mssqlConnector.js'
+      - 'DocService/sources/canvasservice.js'
+      - 'DocService/sources/DocsCoServer.js'
+      - 'DocService/sources/taskresult.js'
+      - 'DocService/sources/wopiClient.js'
+      - '**/package.json'
+      - '**/npm-shrinkwrap.json'
+      - '.github/workflows/mssqlDatabaseTests.yml'
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   mssql-tests:
     name: MSSQL
