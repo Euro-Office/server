@@ -45,7 +45,10 @@ const sqlBase = require('./databaseConnectors/baseConnector');
 const utilsDocService = require('./utilsDocService');
 
 const cfgTokenEnableBrowser = config.get('services.CoAuthoring.token.enable.browser');
-const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilder.enable');
+// Added in 9.3.9: a default.json kept from an older release (mounted config folder) lacks the key
+const cfgDocbuilderEnable = config.has('services.CoAuthoring.server.docbuilder.enable')
+  ? config.get('services.CoAuthoring.server.docbuilder.enable')
+  : false;
 
 const CONVERT_ASYNC_DELAY = 1000;
 
