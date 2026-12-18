@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 // WOPI-derived outbound requests must not bypass the externalRequest protection (ALLOWED_HOST is named by an ipfilter rule the way an administrator would; DENIED_HOST is not)
 const ALLOWED_HOST = '127.0.0.1';
 const DENIED_HOST = '127.0.0.2';
@@ -330,21 +335,21 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
   describe('CheckFileInfo path (wopiClient.checkFileInfo)', () => {
     it('is blocked for a private wopiSrc', async () => {
       const before = deniedHits.length;
-      const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctx, `http://${DENIED_HOST}:${deniedPort}/wopi`, 'tok');
+      const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctx, `http://${DENIED_HOST}:${deniedPort}/wopi`, {access_token: 'tok'});
       expect(fileInfo.error).toBe(true);
       expect(deniedHits.length).toBe(before);
     });
 
     it('succeeds for an allowed wopiSrc', async () => {
       const before = allowedHits.length;
-      const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctx, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, 'tok');
+      const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctx, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, {access_token: 'tok'});
       expect(fileInfo).toEqual(expect.objectContaining({BaseFileName: 'sample.docx'}));
       expect(allowedHits.length).toBe(before + 1);
     });
 
     it('is blocked when an allowed host redirects to a private address', async () => {
       const before = deniedHits.length;
-      const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctx, `http://${ALLOWED_HOST}:${redirectPort}/wopi`, 'tok');
+      const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctx, `http://${ALLOWED_HOST}:${redirectPort}/wopi`, {access_token: 'tok'});
       expect(fileInfo.error).toBe(true);
       expect(deniedHits.length).toBe(before);
     });
@@ -382,7 +387,15 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
   describe('exported WOPI functions do not reach a private host', () => {
     it('putRelativeFile is blocked', async () => {
       const before = deniedHits.length;
-      const res = await wopiClient.putRelativeFile(ctx, `http://${DENIED_HOST}:${deniedPort}/wopi`, 'tok', Buffer.from('x'), undefined, 1, '.docx');
+      const res = await wopiClient.putRelativeFile(
+        ctx,
+        `http://${DENIED_HOST}:${deniedPort}/wopi`,
+        {access_token: 'tok'},
+        Buffer.from('x'),
+        undefined,
+        1,
+        '.docx'
+      );
       expect(res).toBeUndefined();
       expect(deniedHits.length).toBe(before);
     });
@@ -414,7 +427,15 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
 
     it('putRelativeFile reaches an allowed host', async () => {
       const before = allowedHits.length;
-      const res = await wopiClient.putRelativeFile(ctx, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, 'tok', Buffer.from('x'), undefined, 1, '.docx');
+      const res = await wopiClient.putRelativeFile(
+        ctx,
+        `http://${ALLOWED_HOST}:${allowedPort}/wopi`,
+        {access_token: 'tok'},
+        Buffer.from('x'),
+        undefined,
+        1,
+        '.docx'
+      );
       expect(res).toEqual(expect.objectContaining({BaseFileName: 'sample.docx'}));
       expect(allowedHits.length).toBe(before + 1);
     });
@@ -430,7 +451,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
       const res = await wopiClient.putRelativeFile(
         ctxNoAllow,
         `http://${ALLOWED_HOST}:${allowedPort}/wopi`,
-        'tok',
+        {access_token: 'tok'},
         Buffer.from('x'),
         undefined,
         1,
@@ -454,7 +475,15 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
         directIfIn: {allowList: [], jwtToken: true}
       });
       const allowedBefore = allowedHits.length;
-      await wopiClient.putRelativeFile(ctxProxy, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, 'tok', Buffer.from('x'), undefined, 1, '.docx');
+      await wopiClient.putRelativeFile(
+        ctxProxy,
+        `http://${ALLOWED_HOST}:${allowedPort}/wopi`,
+        {access_token: 'tok'},
+        Buffer.from('x'),
+        undefined,
+        1,
+        '.docx'
+      );
       expect(proxyHits.length).toBe(proxyBefore + 1);
       expect(allowedHits.length).toBe(allowedBefore);
       expect(deniedHits.length).toBe(deniedBefore);
@@ -548,14 +577,14 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
     it('lets CheckFileInfo reach a private host the rules explicitly allow', async () => {
       const before = deniedHits.length;
       const ctxAllow = makeIpFilterCtx([{address: DENIED_HOST, allowed: true}]);
-      const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxAllow, wopiUrl(DENIED_HOST), 'tok');
+      const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxAllow, wopiUrl(DENIED_HOST), {access_token: 'tok'});
       expect(fileInfo).toEqual(expect.objectContaining({BaseFileName: 'sample.docx'}));
       expect(deniedHits.length).toBe(before + 1);
     });
 
     it('still blocks the same private host under the default catch-all rule', async () => {
       const before = deniedHits.length;
-      const {fileInfo} = await wopiClient._checkFileInfoForTesting(makeIpFilterCtx(PUBLIC_RULES), wopiUrl(DENIED_HOST), 'tok');
+      const {fileInfo} = await wopiClient._checkFileInfoForTesting(makeIpFilterCtx(PUBLIC_RULES), wopiUrl(DENIED_HOST), {access_token: 'tok'});
       expect(fileInfo.error).toBe(true);
       expect(deniedHits.length).toBe(before);
     });
@@ -572,7 +601,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
         const beforeProxy = proxyHits.length;
         const {useProxy, ...rest} = action;
         const ctxCase = makeIpFilterCtx(PUBLIC_RULES, agent, {...rest, proxyUrl: useProxy ? `http://${ALLOWED_HOST}:${proxyPort}` : ''});
-        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxCase, wopiUrl(DENIED_HOST), 'tok');
+        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxCase, wopiUrl(DENIED_HOST), {access_token: 'tok'});
         expect(fileInfo.error).toBe(true);
         expect(deniedHits.length).toBe(beforeDenied);
         expect(proxyHits.length).toBe(beforeProxy);
@@ -637,7 +666,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
         const beforeProxy = proxyHits.length;
         const {useProxy, ...rest} = action;
         const ctxDeny = makeIpFilterCtx(rules, agent, {...rest, proxyUrl: useProxy ? `http://${ALLOWED_HOST}:${proxyPort}` : ''});
-        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxDeny, wopiUrl(DENIED_HOST), 'tok');
+        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxDeny, wopiUrl(DENIED_HOST), {access_token: 'tok'});
         expect(fileInfo.error).toBe(true);
         expect(deniedHits.length).toBe(beforeDenied);
         expect(proxyHits.length).toBe(beforeProxy);
@@ -649,7 +678,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
       it('reaches a private host with no rule naming it', async () => {
         const before = deniedHits.length;
         const ctxOff = makeIpFilterCtx(PUBLIC_RULES, {}, undefined, {requireIpFilterRule: false});
-        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxOff, wopiUrl(DENIED_HOST), 'tok');
+        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxOff, wopiUrl(DENIED_HOST), {access_token: 'tok'});
         expect(fileInfo).toEqual(expect.objectContaining({BaseFileName: 'sample.docx'}));
         expect(deniedHits.length).toBe(before + 1);
       });
@@ -672,7 +701,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
           {proxyUrl: `http://${ALLOWED_HOST}:${proxyPort}`},
           {requireIpFilterRule: false}
         );
-        await wopiClient._checkFileInfoForTesting(ctxOff, wopiUrl(DENIED_HOST), 'tok');
+        await wopiClient._checkFileInfoForTesting(ctxOff, wopiUrl(DENIED_HOST), {access_token: 'tok'});
         expect(proxyHits.length).toBe(beforeProxy + 1);
         expect(deniedHits.length).toBe(beforeDenied);
       });
@@ -680,7 +709,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
       it('still obeys action.allow=false', async () => {
         const beforeDenied = deniedHits.length;
         const ctxOff = makeIpFilterCtx(PUBLIC_RULES, {}, {allow: false}, {requireIpFilterRule: false});
-        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxOff, wopiUrl(DENIED_HOST), 'tok');
+        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxOff, wopiUrl(DENIED_HOST), {access_token: 'tok'});
         expect(fileInfo.error).toBe(true);
         expect(deniedHits.length).toBe(beforeDenied);
       });
@@ -695,7 +724,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
           {proxyUrl: `http://${ALLOWED_HOST}:${proxyPort}`, directIfIn: {allowList: [`http://${DENIED_HOST}:${deniedPort}/`]}},
           {requireIpFilterRule: false}
         );
-        await wopiClient._checkFileInfoForTesting(ctxDirect, wopiUrl(DENIED_HOST), 'tok');
+        await wopiClient._checkFileInfoForTesting(ctxDirect, wopiUrl(DENIED_HOST), {access_token: 'tok'});
         expect(deniedHits.length).toBe(beforeDenied + 1);
         expect(proxyHits.length).toBe(beforeProxy);
       });
@@ -743,7 +772,9 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
       it('is refused before any request leaves', async () => {
         const before = allowedHits.length;
         const ctxPublicOnly = makeIpFilterCtx(PUBLIC_RULES);
-        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxPublicOnly, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, 'tok');
+        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxPublicOnly, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, {
+          access_token: 'tok'
+        });
         expect(fileInfo.error).toBe(true);
         expect(allowedHits.length).toBe(before);
       });
@@ -751,7 +782,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
       it('is contacted once a rule names it', async () => {
         const before = allowedHits.length;
         const ctxNamed = makeIpFilterCtx([{address: ALLOWED_HOST, allowed: true}, ...PUBLIC_RULES]);
-        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxNamed, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, 'tok');
+        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxNamed, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, {access_token: 'tok'});
         expect(fileInfo).toEqual(expect.objectContaining({BaseFileName: 'sample.docx'}));
         expect(allowedHits.length).toBe(before + 1);
       });
@@ -759,7 +790,7 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
       it('is reachable again with the flag off, which is what the flag is for', async () => {
         const before = allowedHits.length;
         const ctxOff = makeIpFilterCtx(PUBLIC_RULES, {}, undefined, {requireIpFilterRule: false});
-        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxOff, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, 'tok');
+        const {fileInfo} = await wopiClient._checkFileInfoForTesting(ctxOff, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, {access_token: 'tok'});
         expect(fileInfo).toEqual(expect.objectContaining({BaseFileName: 'sample.docx'}));
         expect(allowedHits.length).toBe(before + 1);
       });
@@ -970,6 +1001,30 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
         const crossOrigin = await driveChain(c, 'http://a.test/1', {'http://a.test/1': 'http://b.test/2'}, {}, resource);
         expect(crossOrigin.seenHeaders[1]['X-WOPI-TimeStamp']).toBeUndefined();
         expect(crossOrigin.seenHeaders[1].Authorization).toBeUndefined();
+      });
+
+      // a host that sends the token as header lines gets them on every hop of its own, and never in the url
+      it('re-applies access_header on a CheckFileInfo hop without putting a token into the url', async () => {
+        const res = await driveChain(
+          chainCtx(),
+          'http://a.test/w',
+          {'http://a.test/w': 'http://b.test/w2?x=1'},
+          {'X-Office-Access-Token': 'tok'},
+          {kind: 'checkFileInfo', access_header: 'X-Office-Access-Token: tok'}
+        );
+        expect(res.seenUris[1]).toBe('http://b.test/w2');
+        expect(res.seenHeaders[1]['X-Office-Access-Token']).toBe('tok');
+        expect(res.seenHeaders[1]['X-WOPI-TimeStamp']).toBeDefined();
+      });
+
+      it('drops the access_header credential when a contents hop leaves its origin', async () => {
+        const resource = {kind: 'contents', access_header: 'X-Office-Access-Token: tok'};
+        const headers = {'X-Office-Access-Token': 'tok'};
+        const sameOrigin = await driveChain(chainCtx(), 'http://a.test/1', {'http://a.test/1': 'http://a.test/2'}, headers, resource);
+        expect(sameOrigin.seenHeaders[1]['X-Office-Access-Token']).toBe('tok');
+        const crossOrigin = await driveChain(chainCtx(), 'http://a.test/1', {'http://a.test/1': 'http://b.test/2'}, headers, resource);
+        expect(crossOrigin.seenHeaders[1]['X-Office-Access-Token']).toBeUndefined();
+        expect(crossOrigin.seenHeaders[1]['X-WOPI-TimeStamp']).toBeUndefined();
       });
 
       // leaving the credential origin is one-way: a later hop back onto the same host must not revive the bearer
