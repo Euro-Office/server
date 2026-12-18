@@ -35,7 +35,8 @@ const commonDefines = require('./../../Common/sources/commondefines');
 const cfgMaxDownloadBytes = config.get('FileConverter.converter.maxDownloadBytes');
 const cfgWopiPrivateKey = config.get('wopi.privateKey');
 const cfgWopiPrivateKeyOld = config.get('wopi.privateKeyOld');
-const cfgWopiSendAuthorizationHeader = config.get('wopi.sendAuthorizationHeader');
+// Added in 9.3.9: a default.json kept from an older release (mounted config folder) lacks the key
+const cfgWopiSendAuthorizationHeader = config.has('wopi.sendAuthorizationHeader') ? config.get('wopi.sendAuthorizationHeader') : false;
 
 const cryptoSign = util.promisify(crypto.sign);
 
