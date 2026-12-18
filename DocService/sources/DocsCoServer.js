@@ -106,6 +106,7 @@ const pubsubService = require('./pubsubRabbitMQ');
 const wopiClient = require('./wopiClient');
 const forgottenFiles = require('./forgottenFiles');
 const wopiEgress = require('./wopiEgress');
+const sessionAccess = require('./sessionAccess');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
 const operationContext = require('./../../Common/sources/operationContext');
 const tenantManager = require('./../../Common/sources/tenantManager');
@@ -576,6 +577,8 @@ function fillJwtByConnection(ctx, conn) {
     // presenter viewer opens with same session jwt. do not put sessionId to jwt
     // edit.ds_sessionId = conn.sessionId;
     edit.ds_sessionTimeConnect = conn.sessionTimeConnect;
+    //a reconnect takes back the stored callback only when it is the one this connection had
+    edit.ds_callbackHash = conn.callbackHash ?? sessionAccess.hashCallback(undefined);
 
     // signed with the key derived for the session family, so an inbox token cannot pass at a session sink even where both read one secret file
     return yield signToken(ctx, constants.JWT_PURPOSE_EDITOR_SESSION, payload, tenTokenSessionAlgorithm, tenTokenSessionExpires / 1000);
@@ -3151,6 +3154,7 @@ exports.install = function (server, app, callbackFunction) {
       // the url a verified token carried; only that url may be opened as an authorized request
       let signedUrl;
       let signedFileType;
+      let sessionCallbackHash;
       //check jwt
       const token = data.jwtSession || data.jwtOpen;
       if (tenTokenEnableBrowser || token) {
@@ -3169,6 +3173,7 @@ exports.install = function (server, app, callbackFunction) {
             // a session token carries the url signed at open; one issued without it leaves the client url unsigned
             signedUrl = decoded.document?.url;
             signedFileType = decoded.document?.fileType;
+            sessionCallbackHash = decoded.editorConfig.ds_callbackHash;
           } else if (decoded.version) {
             //version required, but maybe add new type like jwtSession?
             //version history
@@ -3215,7 +3220,20 @@ exports.install = function (server, app, callbackFunction) {
       const result = yield taskResult.select(ctx, docId);
       const resultRow = result.length > 0 ? result[0] : null;
       if (isSessionAuth) {
-        data.documentCallbackUrl = getSessionCallback(ctx, resultRow, user.indexUser);
+        const sessionCallback = sessionAccess.checkSessionCallback(ctx, getSessionCallback(ctx, resultRow, user.indexUser), sessionCallbackHash);
+        if (!sessionCallback.ok) {
+          //the restore code lets an editor without unsaved changes ask the integrator to reload the document;
+          //a WOPI editor asks over this connection, which is closed here, so it gets the code for an expired session
+          //a WOPI client names its WOPISrc when it connects; it only picks the code here
+          if (utils.getWopiSrcByConnection(ctx, conn) || sessionAccess.isWopiDocument(resultRow?.callback)) {
+            sendDataDisconnectReason(ctx, conn, constants.SESSION_ABSOLUTE_CODE, constants.SESSION_ABSOLUTE_REASON);
+          } else {
+            sendDataDisconnectReason(ctx, conn, constants.RESTORE_CODE, constants.RESTORE);
+          }
+          conn.disconnect(true);
+          return;
+        }
+        data.documentCallbackUrl = sessionCallback.callback;
       }
       let wopiParams = null,
         wopiParamsFull = null,
@@ -3319,6 +3337,7 @@ exports.install = function (server, app, callbackFunction) {
       conn.fileName = data.fileName;
       conn.signedUrl = signedUrl;
       conn.signedFileType = signedFileType;
+      conn.callbackHash = sessionAccess.hashCallback(data.documentCallbackUrl);
       conn.permissions = data.permissions;
       conn.mode = data.mode;
       conn.user = {
