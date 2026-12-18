@@ -80,8 +80,12 @@ const {startHttpServer} = require('./serverStartup');
 
 const cfgWopiEnable = config.get('wopi.enable');
 const cfgWopiDummyEnable = config.get('wopi.dummy.enable');
-const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilderEnable');
-const cfgConvertServiceEnable = config.get('services.CoAuthoring.server.convertServiceEnable');
+const cfgDocbuilderEnable = config.has('services.CoAuthoring.server.docbuilderEnable')
+  ? config.get('services.CoAuthoring.server.docbuilderEnable')
+  : true;
+const cfgConvertServiceEnable = config.has('services.CoAuthoring.server.convertServiceEnable')
+  ? config.get('services.CoAuthoring.server.convertServiceEnable')
+  : true;
 const cfgHtmlTemplate = config.get('wopi.htmlTemplate');
 const cfgTokenEnableBrowser = config.get('services.CoAuthoring.token.enable.browser');
 const cfgTokenEnableRequestInbox = config.get('services.CoAuthoring.token.enable.request.inbox');

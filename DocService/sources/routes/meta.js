@@ -50,8 +50,12 @@ const operationContext = require('../../../Common/sources/operationContext');
 const router = express.Router();
 
 const cfgDocumentFormatsFile = config.get('services.CoAuthoring.server.documentFormatsFile');
-const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilderEnable');
-const cfgConvertServiceEnable = config.get('services.CoAuthoring.server.convertServiceEnable');
+const cfgDocbuilderEnable = config.has('services.CoAuthoring.server.docbuilderEnable')
+  ? config.get('services.CoAuthoring.server.docbuilderEnable')
+  : true;
+const cfgConvertServiceEnable = config.has('services.CoAuthoring.server.convertServiceEnable')
+  ? config.get('services.CoAuthoring.server.convertServiceEnable')
+  : true;
 
 const LOCALE_SUBDIR = path.join('apps', 'documenteditor', 'main', 'locale');
 
