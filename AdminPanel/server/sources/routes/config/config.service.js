@@ -30,6 +30,11 @@
  *
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 'use strict';
 const Ajv = require('ajv');
 const addFormats = require('ajv-formats');

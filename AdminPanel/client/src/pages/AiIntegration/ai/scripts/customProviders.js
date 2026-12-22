@@ -30,6 +30,11 @@
  *
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 let providersList = new ListView(document.getElementById('providers-list'), {
 	emptyText: 'The list is empty, press + to add the file',
 	renderItem: function(item) {
