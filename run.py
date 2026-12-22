@@ -1,4 +1,7 @@
 #!/usr/bin/env python
+# SPDX-License-Identifier: AGPL-3.0-only
+# SPDX-FileCopyrightText: Euro-Office contributors
+
 import sys
 sys.path.append('../build_tools/scripts')
 import os

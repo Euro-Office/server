@@ -16,6 +16,7 @@ const storage = require('../../Common/sources/storage/storage-base');
 const taskResult = require('../../DocService/sources/taskresult');
 const wopiClient = require('../../DocService/sources/wopiClient');
 const wopiUtils = require('../../DocService/sources/wopiUtils');
+const wopiEgress = require('../../DocService/sources/wopiEgress');
 const utils = require('../../Common/sources/utils');
 const config = require('../../Common/node_modules/config');
 const operationContext = require('../../Common/sources/operationContext');
@@ -930,10 +931,7 @@ describe('final-save queue recovery', () => {
     };
     jest.spyOn(wopiClient, 'parseWopiCallback').mockReturnValue(wopiParams);
     jest.spyOn(wopiClient, 'putFile').mockResolvedValue({body: ''});
-    jest.spyOn(utils, 'checkHostFilter').mockImplementation(function* () {
-      yield Promise.resolve();
-      return 0;
-    });
+    jest.spyOn(wopiEgress, 'post').mockImplementation((ctx, uri, opts) => utils.postRequestPromise(ctx, uri, opts));
     jest.spyOn(wopiUtils, 'fillStandardHeaders').mockResolvedValue(undefined);
     jest
       .spyOn(utils, 'postRequestPromise')

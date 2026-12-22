@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -145,6 +160,8 @@ exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET_OTS = exports.AVS_OFFICESTUDIO_FILE_SP
 exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET_XLSX_FLAT = exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET + 0x000b;
 exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET_XLSX_PACKAGE = exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET + 0x000c;
 exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET_NUMBERS = exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET + 0x000d;
+exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET_TSV = exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET + 0x0014;
+exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET_SCSV = exports.AVS_OFFICESTUDIO_FILE_SPREADSHEET + 0x0024;
 
 exports.AVS_OFFICESTUDIO_FILE_CROSSPLATFORM = 0x0200;
 exports.AVS_OFFICESTUDIO_FILE_CROSSPLATFORM_PDF = exports.AVS_OFFICESTUDIO_FILE_CROSSPLATFORM + 0x0001;
@@ -292,6 +309,36 @@ exports.JWT_EXPIRED_CODE = 4005;
 exports.JWT_EXPIRED_REASON = 'token:';
 exports.JWT_ERROR_CODE = 4006;
 exports.JWT_ERROR_REASON = 'token:';
+
+// purpose label for the key that signs the WOPI convert-and-edit status token
+exports.JWT_PURPOSE_WOPI_CONVERT = 'wopi-convert-and-edit';
+
+// purpose labels of every inbound token sink; the registry that maps them to keys and rules lives in DocService/sources/jwtService.js
+exports.JWT_PURPOSE_CONVERTER = 'converter';
+exports.JWT_PURPOSE_DOCBUILDER = 'docbuilder';
+// the from-file endpoints have no legacy callers, so they get their own labels and demand the operation claim outright
+exports.JWT_PURPOSE_CONVERTER_FROM_FILE = 'converter-from-file';
+exports.JWT_PURPOSE_DOCBUILDER_FROM_FILE = 'docbuilder-from-file';
+exports.JWT_PURPOSE_COMMAND = 'command';
+exports.JWT_PURPOSE_DOWNLOAD = 'download';
+// one label per browser sink, but not one token per sink: the config, history and WOPI tokens are each presented at several of them
+exports.JWT_PURPOSE_BROWSER_OPEN = 'browser-open';
+exports.JWT_PURPOSE_BROWSER_IMGURLS = 'browser-imgurls';
+exports.JWT_PURPOSE_BROWSER_DOWNLOADAS = 'browser-downloadas';
+exports.JWT_PURPOSE_BROWSER_SAVE_RELATIVE = 'browser-save-relative';
+// one token is issued per open document and comes back to every session sink, so the session family has exactly one label
+exports.JWT_PURPOSE_EDITOR_SESSION = 'editor-session';
+// also the derivation label of the key that signs the print-file URL token
+exports.JWT_PURPOSE_PRINT_FILE = 'printfile';
+
+// the claim an integrator puts in the token to state what the token authorizes; the wire values are converter, docbuilder and command, and a from-file route expects the same value as its body counterpart
+// download and the browser/session sinks name no operation: they share tokens with each other, so a token addressed to one of them would be refused by the next
+exports.JWT_CLAIM_OPERATION = 'operation';
+// the operation claim of the tokens Document Server signs for its own outgoing requests; reserved, so no inbound sink accepts a token that carries one
+exports.JWT_OUTBOUND_OPERATION_DOWNLOAD = 'download';
+exports.JWT_OUTBOUND_OPERATION_CALLBACK = 'callback';
+exports.JWT_OUTBOUND_OPERATIONS = [exports.JWT_OUTBOUND_OPERATION_DOWNLOAD, exports.JWT_OUTBOUND_OPERATION_CALLBACK];
+
 exports.DROP_CODE = 4007;
 exports.DROP_REASON = 'drop';
 exports.UPDATE_VERSION_CODE = 4008;
@@ -325,6 +372,8 @@ exports.TEMPLATES_FOLDER_LOCALE_COLLISON_MAP = {
   'pt-PT': 'pt-PT',
   'zh-TW': 'zh-TW'
 };
+//the signing secret shipped in default.json, publicly known and therefore worthless as a key
+exports.PUBLIC_DEFAULT_SECRET = 'developer-only-not-a-real-secret';
 exports.TABLE_RESULT_SCHEMA = [
   'tenant',
   'id',

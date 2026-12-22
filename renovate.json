@@ -1,0 +1,57 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", ":semanticCommits", ":pinDependencies"],
+  "timezone": "Europe/Berlin",
+  "schedule": ["before 6am on monday"],
+  "prConcurrentLimit": 5,
+  "prHourlyLimit": 2,
+  "labels": ["dependencies"],
+  "dependencyDashboard": true,
+  "ignorePaths": ["**/tests/fixtures/**"],
+  "enabledManagers": ["npm", "dockerfile", "github-actions"],
+  "vulnerabilityAlerts": {
+    "schedule": ["at any time"],
+    "labels": ["security"]
+  },
+  "packageRules": [
+    {
+      "description": "Group non-major updates per service to cut PR noise",
+      "matchManagers": ["npm"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "{{packageFileDir}} non-major"
+    },
+    {
+      "description": "Majors need human approval via the dependency dashboard",
+      "matchUpdateTypes": ["major"],
+      "dependencyDashboardApproval": true
+    },
+    {
+      "description": "AWS SDK: keep client packages in sync",
+      "matchPackageNames": ["@aws-sdk/**"],
+      "groupName": "aws-sdk"
+    },
+    {
+      "description": "Deliberately old / CJS-only pins: do not propose majors",
+      "matchPackageNames": ["mime", "escape-string-regexp", "multer", "sharp", "co", "node-statsd", "cron"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    },
+    {
+      "description": "Node runtime: update Dockerfile and CI together",
+      "matchPackageNames": ["node", "actions/setup-node"],
+      "groupName": "node runtime"
+    },
+    {
+      "description": "GitHub Actions: group and digest-pin",
+      "matchManagers": ["github-actions"],
+      "groupName": "github-actions",
+      "pinDigests": true
+    },
+    {
+      "description": "Base image: manual approval only",
+      "matchManagers": ["dockerfile"],
+      "matchPackageNames": ["ubuntu"],
+      "dependencyDashboardApproval": true
+    }
+  ]
+}

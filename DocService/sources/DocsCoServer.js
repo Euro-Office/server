@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 /*
@@ -72,7 +87,6 @@ const crypto = require('crypto');
 const pathModule = require('path');
 const {isDeepStrictEqual} = require('util');
 const co = require('co');
-const jwt = require('jsonwebtoken');
 const ms = require('ms');
 const bytes = require('bytes');
 const storage = require('./../../Common/sources/storage/storage-base');
@@ -91,15 +105,17 @@ const shutdown = require('./shutdown');
 const pubsubService = require('./pubsubRabbitMQ');
 const wopiClient = require('./wopiClient');
 const forgottenFiles = require('./forgottenFiles');
+const wopiEgress = require('./wopiEgress');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
 const operationContext = require('./../../Common/sources/operationContext');
 const tenantManager = require('./../../Common/sources/tenantManager');
 const aiProxyHandler = require('./ai/aiProxyHandler');
+const {createStartupAttempt} = require('./startupRedis');
+const absentUsers = require('./absentUsers');
+const jwtService = require('./jwtService');
+const {signToken, checkJwt, checkJwtHeader} = jwtService;
 
-const cfgEditorDataStorage = config.get('services.CoAuthoring.server.editorDataStorage');
-const cfgEditorStatStorage = config.get('services.CoAuthoring.server.editorStatStorage');
-const editorDataStorage = require('./' + cfgEditorDataStorage);
-const editorStatStorage = require('./' + (cfgEditorStatStorage || cfgEditorDataStorage));
+const {editorDataStorage, editorStatStorage} = require('./editorDataStorage');
 
 const cfgEditSingleton = config.get('services.CoAuthoring.server.edit_singleton');
 const cfgEditor = config.get('services.CoAuthoring.editor');
@@ -121,7 +137,6 @@ const cfgTokenSessionAlgorithm = config.get('services.CoAuthoring.token.session.
 const cfgTokenSessionExpires = config.get('services.CoAuthoring.token.session.expires');
 const cfgTokenInboxHeader = config.get('services.CoAuthoring.token.inbox.header');
 const cfgTokenInboxPrefix = config.get('services.CoAuthoring.token.inbox.prefix');
-const cfgTokenVerifyOptions = config.util.cloneDeep(config.get('services.CoAuthoring.token.verifyOptions'));
 const cfgForceSaveEnable = config.get('services.CoAuthoring.autoAssembly.enable');
 const cfgForceSaveInterval = config.get('services.CoAuthoring.autoAssembly.interval');
 const cfgQueueRetentionPeriod = config.get('queue.retentionPeriod');
@@ -131,12 +146,14 @@ const cfgMaxRequestChanges = config.get('services.CoAuthoring.server.maxRequestC
 const cfgErrorFiles = config.get('FileConverter.converter.errorfiles');
 const cfgOpenProtectedFile = config.get('services.CoAuthoring.server.openProtectedFile');
 const cfgIsAnonymousSupport = config.get('services.CoAuthoring.server.isAnonymousSupport');
+const cfgAllowLocalNetworkAccessIframes = config.has('security.allowLocalNetworkAccessIframes')
+  ? config.get('security.allowLocalNetworkAccessIframes')
+  : false;
 const cfgTokenRequiredParams = config.get('services.CoAuthoring.server.tokenRequiredParams');
 const cfgImageSize = config.get('services.CoAuthoring.server.limits_image_size');
 const cfgTypesUpload = config.get('services.CoAuthoring.utils.limits_image_types_upload');
 const cfgForceSaveUsingButtonWithoutChanges = config.get('services.CoAuthoring.server.forceSaveUsingButtonWithoutChanges');
 //todo tenant
-const cfgExpDocumentsCron = config.get('services.CoAuthoring.expire.documentsCron');
 const cfgRefreshLockInterval = ms(config.get('wopi.refreshLockInterval'));
 const cfgSocketIoConnection = config.util.cloneDeep(config.get('services.CoAuthoring.socketio.connection'));
 const cfgTableResult = config.get('services.CoAuthoring.sql.tableResult');
@@ -160,15 +177,18 @@ if (process.env.REDIS_SERVER_DB_KEYS_NUM) {
 }
 const clientStatsD = statsDClient.getClient();
 let connections = []; // Active connections
+let io, startupAttempt;
 const lockDocumentsTimerId = {}; //to drop connection that can't unlockDocument
 let pubsub;
 let queue;
 let shutdownFlag = false;
 let preStopFlag = false;
-const expDocumentsStep = gc.getCronStep(cfgExpDocumentsCron);
+let socketIoClosing = false; // this process closed Socket.IO (shutdown); see 'disconnect'
+const expDocumentsStep = gc.getDocumentsExpireStep();
 
 const MIN_SAVE_EXPIRATION = 60000;
 const SHARD_ID = crypto.randomBytes(16).toString('base64'); //16 as guid
+const shardConnectionCounts = require('./shardConnectionCounts').create(SHARD_ID);
 
 const PRECISION = [
   {name: 'hour', val: ms('1h')},
@@ -437,7 +457,12 @@ CRecalcIndex.prototype = {
   }
 };
 
-function updatePresenceCounters(ctx, conn, val) {
+/**
+ * @param {object} [opt_done] - kept across the retries of one close: the counters marked in it
+ *   were changed already and are not changed again
+ */
+function updatePresenceCounters(ctx, conn, val, opt_done) {
+  const done = opt_done || {};
   return co(function* () {
     let aggregationCtx;
     if (tenantManager.isMultitenantMode(ctx) && !tenantManager.isDefaultTenant(ctx)) {
@@ -446,56 +471,53 @@ function updatePresenceCounters(ctx, conn, val) {
       aggregationCtx.init(tenantManager.getDefautTenant(), ctx.docId, ctx.userId);
       //yield ctx.initTenantCache(); //no need.only global config
     }
+    let incrCount, getCount, gaugeName;
     if (utils.isLiveViewer(conn)) {
-      yield editorStat.incrLiveViewerConnectionsCountByShard(ctx, SHARD_ID, val);
-      if (aggregationCtx) {
-        yield editorStat.incrLiveViewerConnectionsCountByShard(aggregationCtx, SHARD_ID, val);
-      }
-      if (clientStatsD) {
-        const countLiveView = yield editorStat.getLiveViewerConnectionsCount(ctx, connections);
-        clientStatsD.gauge('expireDoc.connections.liveview', countLiveView);
-      }
+      incrCount = countCtx => editorStat.incrLiveViewerConnectionsCountByShard(countCtx, SHARD_ID, val);
+      getCount = () => editorStat.getLiveViewerConnectionsCount(ctx, connections);
+      gaugeName = 'expireDoc.connections.liveview';
     } else if (conn.isCloseCoAuthoring || (conn.user && conn.user.view)) {
-      yield editorStat.incrViewerConnectionsCountByShard(ctx, SHARD_ID, val);
-      if (aggregationCtx) {
-        yield editorStat.incrViewerConnectionsCountByShard(aggregationCtx, SHARD_ID, val);
-      }
-      if (clientStatsD) {
-        const countView = yield editorStat.getViewerConnectionsCount(ctx, connections);
-        clientStatsD.gauge('expireDoc.connections.view', countView);
-      }
+      incrCount = countCtx => editorStat.incrViewerConnectionsCountByShard(countCtx, SHARD_ID, val);
+      getCount = () => editorStat.getViewerConnectionsCount(ctx, connections);
+      gaugeName = 'expireDoc.connections.view';
     } else {
-      yield editorStat.incrEditorConnectionsCountByShard(ctx, SHARD_ID, val);
-      if (aggregationCtx) {
-        yield editorStat.incrEditorConnectionsCountByShard(aggregationCtx, SHARD_ID, val);
-      }
-      if (clientStatsD) {
-        const countEditors = yield editorStat.getEditorConnectionsCount(ctx, connections);
-        clientStatsD.gauge('expireDoc.connections.edit', countEditors);
-      }
+      incrCount = countCtx => editorStat.incrEditorConnectionsCountByShard(countCtx, SHARD_ID, val);
+      getCount = () => editorStat.getEditorConnectionsCount(ctx, connections);
+      gaugeName = 'expireDoc.connections.edit';
+    }
+    if (!done.shard) {
+      yield incrCount(ctx);
+      done.shard = true;
+    }
+    if (aggregationCtx && !done.aggregation) {
+      yield incrCount(aggregationCtx);
+      done.aggregation = true;
+    }
+    if (clientStatsD) {
+      clientStatsD.gauge(gaugeName, yield getCount());
     }
   });
 }
-function addPresence(ctx, conn, updateCunters) {
+function addPresence(ctx, conn, updateCunters, opt_countersDone) {
   return co(function* () {
     yield editorData.addPresence(ctx, conn.docId, conn.user.id, utils.getConnectionInfoStr(conn));
     if (updateCunters) {
-      yield updatePresenceCounters(ctx, conn, 1);
+      yield updatePresenceCounters(ctx, conn, 1, opt_countersDone);
     }
   });
 }
 async function updatePresence(ctx, conn) {
   if (editorData.updatePresence) {
-    return await editorData.updatePresence(ctx, conn.docId, conn.user.id);
+    return await editorData.updatePresence(ctx, conn.docId, conn.user.id, utils.getConnectionInfoStr(conn));
   } else {
     //todo remove if after 7.6. code for backward compatibility, because redis in separate repo
     return await editorData.addPresence(ctx, conn.docId, conn.user.id, utils.getConnectionInfoStr(conn));
   }
 }
-function removePresence(ctx, conn) {
+function removePresence(ctx, conn, opt_countersDone) {
   return co(function* () {
-    yield editorData.removePresence(ctx, conn.docId, conn.user.id);
-    yield updatePresenceCounters(ctx, conn, -1);
+    yield editorData.removePresence(ctx, conn.docId, conn.user.id, conn.id);
+    yield updatePresenceCounters(ctx, conn, -1, opt_countersDone);
   });
 }
 
@@ -506,15 +528,16 @@ const changeConnectionInfo = co.wrap(function* (ctx, conn, cmd) {
   }
   return false;
 });
-function signToken(ctx, payload, algorithm, expiresIn, secretElem) {
-  return co(function* () {
-    const options = {algorithm, expiresIn};
-    const secret = yield tenantManager.getTenantSecret(ctx, secretElem);
-    return jwt.sign(payload, utils.getJwtHsKey(secret), options);
-  });
-}
 function needSendChanges(conn) {
   return !conn.user?.view || utils.isLiveViewer(conn);
+}
+//a forcesave assembles the full file and sends it to the callback on behalf of the user, so a viewer must not trigger it
+function canStartForceSave(conn) {
+  return !!conn.user && !conn.user.view;
+}
+//a session token does not sign the callback, so a reconnect reuses the one its user index registered at open instead of the client value
+function getSessionCallback(ctx, row, userIndex) {
+  return (row?.callback && sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, userIndex, true)) || undefined;
 }
 function fillJwtByConnection(ctx, conn) {
   return co(function* () {
@@ -528,11 +551,17 @@ function fillJwtByConnection(ctx, conn) {
     doc.ds_encrypted = conn.encrypted;
     doc.referenceData = conn.referenceData;
     doc.title = conn.fileName;
+    // the url and type a verified token signed at open, so a reconnect that has to download again opens that url
+    // as an authorized request, not one the client names
+    doc.url = conn.signedUrl;
+    doc.fileType = conn.signedFileType;
     const edit = payload.editorConfig;
     //todo
     //edit.callbackUrl = callbackUrl;
     //edit.lang = conn.lang;
-    //edit.mode = conn.mode;
+    // the mode must come back on reconnect, otherwise the client alone decides it and a viewer returns as an editor
+    // a view-only connection stays view-only, whatever mode the client asked for
+    edit.mode = conn.user?.view ? 'view' : conn.mode;
     const user = edit.user;
     user.id = conn.user.idOriginal;
     user.name = conn.user.username;
@@ -548,9 +577,12 @@ function fillJwtByConnection(ctx, conn) {
     // edit.ds_sessionId = conn.sessionId;
     edit.ds_sessionTimeConnect = conn.sessionTimeConnect;
 
-    return yield signToken(ctx, payload, tenTokenSessionAlgorithm, tenTokenSessionExpires / 1000, commonDefines.c_oAscSecretType.Session);
+    // signed with the key derived for the session family, so an inbox token cannot pass at a session sink even where both read one secret file
+    return yield signToken(ctx, constants.JWT_PURPOSE_EDITOR_SESSION, payload, tenTokenSessionAlgorithm, tenTokenSessionExpires / 1000);
   });
 }
+
+const getAllowLocalNetworkAccess = ctx => ctx.getCfg('security.allowLocalNetworkAccessIframes', cfgAllowLocalNetworkAccessIframes) === true;
 
 function sendData(ctx, conn, data) {
   conn.emit('message', data);
@@ -643,17 +675,17 @@ function* updateEditUsers(ctx, licenseInfo, userId, anonym, isLiveViewer) {
     yield editorStat.addPresenceUniqueUsersOfMonth(ctx, userId, period, {anonym, firstOpenDate: now.toISOString()});
   }
 }
-function* getEditorsCount(ctx, docId, opt_hvals) {
+function* getEditorsCount(ctx, docId, opt_presenceEntries) {
   let elem,
     editorsCount = 0;
-  let hvals;
-  if (opt_hvals) {
-    hvals = opt_hvals;
+  let presenceEntries;
+  if (opt_presenceEntries) {
+    presenceEntries = opt_presenceEntries;
   } else {
-    hvals = yield editorData.getPresence(ctx, docId, connections);
+    presenceEntries = yield editorData.getPresence(ctx, docId, connections);
   }
-  for (let i = 0; i < hvals.length; ++i) {
-    elem = JSON.parse(hvals[i]);
+  for (let i = 0; i < presenceEntries.length; ++i) {
+    elem = JSON.parse(presenceEntries[i]);
     if (!elem.view && !elem.isCloseCoAuthoring) {
       editorsCount++;
       break;
@@ -661,8 +693,8 @@ function* getEditorsCount(ctx, docId, opt_hvals) {
   }
   return editorsCount;
 }
-function* hasEditors(ctx, docId, opt_hvals) {
-  const editorsCount = yield* getEditorsCount(ctx, docId, opt_hvals);
+function* hasEditors(ctx, docId, opt_presenceEntries) {
+  const editorsCount = yield* getEditorsCount(ctx, docId, opt_presenceEntries);
   return editorsCount > 0;
 }
 function* isUserReconnect(ctx, docId, userId, connectionId) {
@@ -707,6 +739,7 @@ async function publish(ctx, data, optDocId, optUserId, opt_pubsub) {
   return needPublish;
 }
 function* addTask(data, priority, opt_queue, opt_expiration) {
+  yield wopiEgress.attachPinnedOrigin(data.getCtx(), data.getCmd());
   const realQueue = opt_queue ? opt_queue : queue;
   yield realQueue.addTask(data, priority, opt_expiration);
 }
@@ -738,6 +771,30 @@ function countDeadLetterRequeue(key) {
   deadLetterRequeues.set(key, {...entry, count, at: now});
   return count;
 }
+// A close, and the start of the save it triggers (canvasservice saveFromChanges),
+// are retried when Redis, the database or the queue fails: otherwise the save of
+// the last editor's changes never starts, and the departed editor stays present
+// until the presence expires (for good if Redis lost its data). The wait
+// doubles from 1 s up to 1 min; after the last attempt (about 54 min in all)
+// it is given up and the changes wait for the next open. Each wait is spread by
+// up to 20% either way, so that the closes that failed together (one outage)
+// do not all come back to Redis or the database at the same moment.
+const CLOSE_SAVE_RETRY_MIN_DELAY_MS = 1000;
+const CLOSE_SAVE_RETRY_MAX_DELAY_MS = 60000;
+const CLOSE_SAVE_RETRY_MAX_ATTEMPTS = 60;
+const CLOSE_SAVE_RETRY_JITTER = 0.2;
+/**
+ * @param {number} attempt - the failed attempt, from 1
+ * @param {function(): number} [opt_random] - a number in [0, 1); Math.random by default
+ * @returns {number} milliseconds to wait before the next attempt
+ */
+function getCloseSaveRetryDelay(attempt, opt_random) {
+  const random = opt_random ? opt_random() : Math.random();
+  const delay = Math.min(CLOSE_SAVE_RETRY_MIN_DELAY_MS * 2 ** (attempt - 1), CLOSE_SAVE_RETRY_MAX_DELAY_MS);
+  return Math.round(delay * (1 - CLOSE_SAVE_RETRY_JITTER + 2 * CLOSE_SAVE_RETRY_JITTER * random));
+}
+exports.CLOSE_SAVE_RETRY_MAX_ATTEMPTS = CLOSE_SAVE_RETRY_MAX_ATTEMPTS;
+exports.getCloseSaveRetryDelay = getCloseSaveRetryDelay;
 function* addDelayed(data, ttl, opt_queue, opt_requireConfirm) {
   const realQueue = opt_queue ? opt_queue : queue;
   yield realQueue.addDelayed(data, ttl, opt_requireConfirm);
@@ -772,28 +829,25 @@ async function sendServerRequest(ctx, uri, dataObject, opt_checkAndFixAuthorizat
   let auth;
   if (utils.canIncludeOutboxAuthorization(ctx, uri)) {
     const secret = await tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-    const bodyToken = utils.fillJwtForRequest(ctx, dataObject, secret, true);
-    auth = utils.fillJwtForRequest(ctx, dataObject, secret, false);
+    const bodyToken = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, true);
+    auth = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, false);
     const authLen = auth.length;
     if (opt_checkAndFixAuthorizationLength && !opt_checkAndFixAuthorizationLength(auth, dataObject)) {
-      auth = utils.fillJwtForRequest(ctx, dataObject, secret, false);
+      auth = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_CALLBACK, dataObject, secret, false);
       ctx.logger.warn('authorization too large. Use body token instead. size reduced from %d to %d', authLen, auth.length);
     }
     dataObject.setToken(bodyToken);
   }
-  const headers = {'Content-Type': 'application/json'};
+  // Status callbacks are one-shot POSTs; do not reuse stale keep-alive sockets.
+  const headers = {'Content-Type': 'application/json', Connection: 'close'};
   //isInJwtToken is true because callbackUrl is required field in jwt token
-  const postRes = await utils.postRequestPromise(
-    ctx,
-    uri,
-    JSON.stringify(dataObject),
-    undefined,
-    undefined,
-    tenCallbackRequestTimeout,
-    auth,
-    tenTokenEnableRequestInbox,
+  const postRes = await utils.postRequestPromise(ctx, uri, {
+    data: JSON.stringify(dataObject),
+    timeout: tenCallbackRequestTimeout,
+    authorization: auth,
+    isInJwtToken: tenTokenEnableRequestInbox,
     headers
-  );
+  });
   ctx.logger.debug('postData response: data = %s', postRes.body);
   return postRes.body;
 }
@@ -1128,7 +1182,8 @@ async function startForceSave(
         const selectRes = await taskResult.select(ctx, docId);
         if (selectRes.length > 0) {
           res.code = commonDefines.c_oAscServerCommandErrors.NotModified;
-          if (forceSave) {
+          //the result reaches the browser, and only the relative save needs the link, so never hand out a download link for other types
+          if (forceSave && commonDefines.c_oAscForceSaveTypes.Internal === type) {
             res.url = await getForceSaveUrl(ctx, baseUrl, forceSave.convertInfo);
           }
         } else {
@@ -1224,7 +1279,7 @@ async function saveRelativeFromChanges(ctx, conn, responseKey, data) {
   let forceSaveRes;
   if (tenTokenEnableBrowser || token) {
     docId = null;
-    const checkJwtRes = await checkJwt(ctx, token, commonDefines.c_oAscSecretType.Browser);
+    const checkJwtRes = await checkJwt(ctx, token, constants.JWT_PURPOSE_BROWSER_SAVE_RELATIVE);
     if (checkJwtRes.decoded) {
       docId = checkJwtRes.decoded.key;
     } else {
@@ -1293,7 +1348,7 @@ function* startRPC(ctx, conn, responseKey, data) {
   switch (data.type) {
     case 'sendForm': {
       let forceSaveRes;
-      if (conn.user) {
+      if (canStartForceSave(conn)) {
         //isPrint - to remove forms
         const jsonParams = {documentLayout: {isPrint: true}};
         forceSaveRes = yield startForceSave(
@@ -1314,6 +1369,9 @@ function* startRPC(ctx, conn, responseKey, data) {
           undefined,
           jsonParams
         );
+      } else {
+        ctx.logger.warn('startRPC sendForm access deny: view = %s', conn.user?.view);
+        forceSaveRes = {code: commonDefines.c_oAscServerCommandErrors.UnknownError, time: null, inProgress: false};
       }
       if (!forceSaveRes || commonDefines.c_oAscServerCommandErrors.NoError !== forceSaveRes.code || forceSaveRes.inProgress) {
         sendDataRpc(ctx, conn, responseKey, forceSaveRes);
@@ -1825,53 +1883,15 @@ function createSaveTimer(ctx, docId, opt_userId, opt_userIndex, opt_userLcid, op
   });
 }
 
-function checkJwt(ctx, token, type) {
-  return co(function* () {
-    const tenTokenVerifyOptions = ctx.getCfg('services.CoAuthoring.token.verifyOptions', cfgTokenVerifyOptions);
-
-    const res = {decoded: null, description: null, code: null, token};
-    const secret = yield tenantManager.getTenantSecret(ctx, type);
-    if (undefined == secret) {
-      ctx.logger.warn('empty secret: token = %s', token);
-    }
-    try {
-      res.decoded = jwt.verify(token, utils.getJwtHsKey(secret), tenTokenVerifyOptions);
-      ctx.logger.debug('checkJwt success: decoded = %j', res.decoded);
-    } catch (err) {
-      ctx.logger.warn('checkJwt error: name = %s message = %s token = %s', err.name, err.message, token);
-      if ('TokenExpiredError' === err.name) {
-        res.code = constants.JWT_EXPIRED_CODE;
-        res.description = constants.JWT_EXPIRED_REASON + err.message;
-      } else if ('JsonWebTokenError' === err.name) {
-        res.code = constants.JWT_ERROR_CODE;
-        res.description = constants.JWT_ERROR_REASON + err.message;
-      }
-    }
-    return res;
-  });
-}
-function checkJwtHeader(ctx, req, opt_header, opt_prefix, opt_secretType) {
-  return co(function* () {
-    const tenTokenInboxHeader = ctx.getCfg('services.CoAuthoring.token.inbox.header', cfgTokenInboxHeader);
-    const tenTokenInboxPrefix = ctx.getCfg('services.CoAuthoring.token.inbox.prefix', cfgTokenInboxPrefix);
-
-    const header = opt_header || tenTokenInboxHeader;
-    const prefix = opt_prefix || tenTokenInboxPrefix;
-    const secretType = opt_secretType || commonDefines.c_oAscSecretType.Inbox;
-    const authorization = req.get(header);
-    if (authorization && authorization.startsWith(prefix)) {
-      const token = authorization.substring(prefix.length);
-      return yield checkJwt(ctx, token, secretType);
-    }
-    return null;
-  });
-}
-function getRequestParams(ctx, req, _opt_isNotInBody) {
+function getRequestParams(ctx, req, purpose) {
   return co(function* () {
     const tenTokenEnableRequestInbox = ctx.getCfg('services.CoAuthoring.token.enable.request.inbox', cfgTokenEnableRequestInbox);
     const tenTokenRequiredParams = ctx.getCfg('services.CoAuthoring.server.tokenRequiredParams', cfgTokenRequiredParams);
+    const tenTokenInboxHeader = ctx.getCfg('services.CoAuthoring.token.inbox.header', cfgTokenInboxHeader);
+    const tenTokenInboxPrefix = ctx.getCfg('services.CoAuthoring.token.inbox.prefix', cfgTokenInboxPrefix);
 
-    const res = {code: constants.NO_ERROR, description: '', isDecoded: false, params: undefined};
+    // three views of one request: wireParams is what arrived unsigned, signedParams is what the token carried, params is what the request acts on
+    const res = {code: constants.NO_ERROR, description: '', isDecoded: false, params: undefined, signedParams: {}, wireParams: {}};
     if (req.body && Buffer.isBuffer(req.body) && req.body.length > 0) {
       try {
         res.params = JSON.parse(req.body.toString('utf8'));
@@ -1880,30 +1900,37 @@ function getRequestParams(ctx, req, _opt_isNotInBody) {
       }
     }
     if (!res.params) {
-      res.params = req.query;
+      // a copy, not the live object: the merge below would otherwise rewrite req.query, and proxyCommand forwards it verbatim on the shard hop
+      res.params = utils.assignOwnSafe({}, req.query);
     }
-    if (tenTokenEnableRequestInbox) {
+    const authorization = req.get(tenTokenInboxHeader);
+    const hasBodyToken = !!res.params?.token;
+    const hasHeaderToken = authorization && authorization.startsWith(tenTokenInboxPrefix);
+    if (tenTokenEnableRequestInbox || hasBodyToken || hasHeaderToken) {
       res.code = constants.VKEY;
       let checkJwtRes;
       if (res.params.token) {
-        checkJwtRes = yield checkJwt(ctx, res.params.token, commonDefines.c_oAscSecretType.Inbox);
+        checkJwtRes = yield checkJwt(ctx, res.params.token, purpose);
       } else {
-        checkJwtRes = yield checkJwtHeader(ctx, req);
+        checkJwtRes = yield checkJwtHeader(ctx, req, purpose);
+      }
+      // a rejected or absent token must not leave attacker-controlled request params behind
+      if (!checkJwtRes || !checkJwtRes.decoded) {
+        res.params = {};
       }
       if (checkJwtRes) {
         if (checkJwtRes.decoded) {
           res.code = constants.NO_ERROR;
           res.isDecoded = true;
+          // header tokens keep their fields under payload/query, so the signed view has to be the same flattening the effective one gets
+          res.signedParams = utils.mergeJwtDecodedParams({}, checkJwtRes.decoded);
           if (tenTokenRequiredParams) {
             res.params = {};
+          } else {
+            // the wire view exists only where the wire survives; it is taken before the merge, or a field the token also names would look like one it never had
+            res.wireParams = utils.assignOwnSafe({}, res.params);
           }
-          Object.assign(res.params, checkJwtRes.decoded);
-          if (!utils.isEmptyObject(checkJwtRes.decoded.payload)) {
-            Object.assign(res.params, checkJwtRes.decoded.payload);
-          }
-          if (!utils.isEmptyObject(checkJwtRes.decoded.query)) {
-            Object.assign(res.params, checkJwtRes.decoded.query);
-          }
+          utils.mergeJwtDecodedParams(res.params, checkJwtRes.decoded);
         } else if (constants.JWT_EXPIRED_CODE == checkJwtRes.code) {
           res.code = constants.VKEY_KEY_EXPIRE;
         }
@@ -1918,16 +1945,16 @@ function getLicenseNowUtc() {
   const now = new Date();
   return Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate(), now.getUTCHours(), now.getUTCMinutes(), now.getUTCSeconds()) / 1000;
 }
-const getParticipantMap = co.wrap(function* (ctx, docId, opt_hvals) {
+const getParticipantMap = co.wrap(function* (ctx, docId, opt_presenceEntries) {
   const participantsMap = [];
-  let hvals;
-  if (opt_hvals) {
-    hvals = opt_hvals;
+  let presenceEntries;
+  if (opt_presenceEntries) {
+    presenceEntries = opt_presenceEntries;
   } else {
-    hvals = yield editorData.getPresence(ctx, docId, connections);
+    presenceEntries = yield editorData.getPresence(ctx, docId, connections);
   }
-  for (let i = 0; i < hvals.length; ++i) {
-    const elem = JSON.parse(hvals[i]);
+  for (let i = 0; i < presenceEntries.length; ++i) {
+    const elem = JSON.parse(presenceEntries[i]);
     if (!elem.isCloseCoAuthoring) {
       participantsMap.push(elem);
     }
@@ -1979,6 +2006,7 @@ exports.editorData = editorData;
 exports.editorStat = editorStat;
 exports.editorStatProxy = editorStatProxy;
 exports.sendData = sendData;
+exports.getAllowLocalNetworkAccess = getAllowLocalNetworkAccess;
 exports.modifyConnectionForPassword = modifyConnectionForPassword;
 exports.parseUrl = parseUrl;
 exports.parseReplyData = parseReplyData;
@@ -1988,6 +2016,8 @@ exports.changeConnectionInfo = changeConnectionInfo;
 exports.signToken = signToken;
 exports.publish = publish;
 exports.addTask = addTask;
+// This process's own task queue (undefined in a process that did not install the server).
+exports.getTaskQueue = () => queue;
 exports.addDelayed = addDelayed;
 exports.removeResponse = removeResponse;
 exports.hasEditors = hasEditors;
@@ -2004,9 +2034,15 @@ exports.setForceSave = setForceSave;
 exports.startForceSave = startForceSave;
 exports.resetForceSaveAfterChanges = resetForceSaveAfterChanges;
 exports.getExternalChangeInfo = getExternalChangeInfo;
-exports.checkJwt = checkJwt;
 exports.getRequestParams = getRequestParams;
+// the JWT layer lives in jwtService; re-exported so existing callers and tests keep one entry point
+exports.checkJwt = checkJwt;
 exports.checkJwtHeader = checkJwtHeader;
+exports.canStartForceSave = canStartForceSave;
+exports.fillJwtByConnection = fillJwtByConnection;
+exports.getSessionCallback = getSessionCallback;
+exports.startRPCPromise = co.wrap(startRPC);
+exports.validateJwtPayloadForOperation = jwtService.validateJwtPayloadForOperation;
 
 async function encryptPasswordParams(ctx, data) {
   let dataWithPassword;
@@ -2045,7 +2081,10 @@ async function encryptPasswordParams(ctx, data) {
 exports.encryptPasswordParams = encryptPasswordParams;
 exports.getOpenFormatByEditor = getOpenFormatByEditor;
 exports.install = function (server, app, callbackFunction) {
-  const io = new Server(server, cfgSocketIoConnection);
+  socketIoClosing = false;
+  startupAttempt?.cancel();
+  const installStartup = (startupAttempt = createStartupAttempt(callbackFunction, operationContext.global.logger));
+  io = new Server(server, cfgSocketIoConnection);
 
   io.use((socket, next) => {
     co(function* () {
@@ -2061,8 +2100,8 @@ exports.install = function (server, app, callbackFunction) {
         const handshake = socket.handshake;
         const token = handshake?.auth?.session || handshake?.auth?.token;
         if (tenTokenEnableBrowser || token) {
-          const secretType = handshake?.auth?.session ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
-          checkJwtRes = yield checkJwt(ctx, token, secretType);
+          const purpose = handshake?.auth?.session ? constants.JWT_PURPOSE_EDITOR_SESSION : constants.JWT_PURPOSE_BROWSER_OPEN;
+          checkJwtRes = yield checkJwt(ctx, token, purpose);
           if (!checkJwtRes.decoded) {
             res = new Error('not authorized');
             res.data = {code: checkJwtRes.code, description: checkJwtRes.description};
@@ -2125,7 +2164,13 @@ exports.install = function (server, app, callbackFunction) {
               (conn.isCloseCoAuthoring || (conn.user && conn.user.view)) &&
               ('getLock' == data.type || 'saveChanges' == data.type || 'isSaveLock' == data.type)
             ) {
-              ctx.logger.warn('conn.user.view||isCloseCoAuthoring access deny: type = %s', data.type);
+              ctx.logger.warn(
+                'conn.user.view||isCloseCoAuthoring access deny: type = %s; view = %s; isCloseCoAuthoring = %s; editorType = %s',
+                data.type,
+                conn.user?.view,
+                conn.isCloseCoAuthoring,
+                conn.editorType
+              );
               sendDataDisconnectReason(ctx, conn, constants.ACCESS_DENIED_CODE, constants.ACCESS_DENIED_REASON);
               conn.disconnect(true);
               return;
@@ -2167,7 +2212,7 @@ exports.install = function (server, app, callbackFunction) {
                 yield* checkEndAuthLock(ctx, data.unlock, data.isSave, docId, conn.user.id, data.releaseLocks, data.deleteIndex, conn);
                 break;
               case 'close':
-                yield* closeDocument(ctx, conn);
+                yield* closeDocumentWithRetry(ctx, conn);
                 break;
               case 'openDocument': {
                 const cmd = new commonDefines.InputCommand(data.message);
@@ -2185,7 +2230,7 @@ exports.install = function (server, app, callbackFunction) {
                 break;
               case 'forceSaveStart': {
                 let forceSaveRes;
-                if (conn.user) {
+                if (canStartForceSave(conn)) {
                   forceSaveRes = yield startForceSave(
                     ctx,
                     docId,
@@ -2203,6 +2248,7 @@ exports.install = function (server, app, callbackFunction) {
                     conn
                   );
                 } else {
+                  ctx.logger.warn('forceSaveStart access deny: view = %s', conn.user?.view);
                   forceSaveRes = {code: commonDefines.c_oAscServerCommandErrors.UnknownError, time: null};
                 }
                 sendData(ctx, conn, {type: 'forceSaveStart', messages: forceSaveRes});
@@ -2232,14 +2278,7 @@ exports.install = function (server, app, callbackFunction) {
       });
       conn.on('disconnect', reason => {
         return co(function* () {
-          const ctx = new operationContext.Context();
-          try {
-            ctx.initFromConnection(conn);
-            yield ctx.initTenantCache();
-            yield* closeDocument(ctx, conn, reason);
-          } catch (err) {
-            ctx.logger.error('Error conn close:', err);
-          }
+          yield* closeDocumentWithRetry(new operationContext.Context(), conn, reason);
         });
       });
 
@@ -2277,12 +2316,64 @@ exports.install = function (server, app, callbackFunction) {
   });
 
   /**
+   * Runs closeDocument, again after a failure (see getCloseSaveRetryDelay), for a disconnect (reason set)
+   * and for the client's 'close' message (no reason).
+   * @param ctx
+   * @param conn
+   * @param [reason] - the reason of the disconnection
+   */
+  function* closeDocumentWithRetry(ctx, conn, reason) {
+    // The steps a failed attempt already did, so that a retry does not repeat them.
+    const closeState = {};
+    for (let attempt = 1; ; ++attempt) {
+      try {
+        ctx.initFromConnection(conn);
+        // A client's 'close' (no reason) still runs its first attempt, as it always did: the client
+        // asked for it while its socket worked. A disconnect and any retry stop.
+        if (socketIoClosing && (reason || attempt > 1)) {
+          // Exiting: keep the editor data for a reconnect elsewhere, as a killed process would (see absentUsers.js).
+          if (attempt > 1) {
+            ctx.logger.warn('closeDocument retry stopped: the server is shutting down; the save is left to GC or to the next open');
+          } else {
+            ctx.logger.info('closeDocument skipped: the server is shutting down');
+          }
+          return;
+        }
+        if (!reason && attempt > 1 && conn.disconnected && !conn.isCloseCoAuthoring) {
+          // The editor left before its 'close' made it a viewer: its disconnect closed it as an editor.
+          ctx.logger.info('closeDocument retry stopped: the connection was closed as an editor meanwhile');
+          return;
+        }
+        yield ctx.initTenantCache();
+        yield* closeDocument(ctx, conn, reason, closeState);
+        if (attempt > 1) {
+          ctx.logger.info('closeDocument done on attempt %d', attempt);
+        }
+        return;
+      } catch (err) {
+        if (attempt >= CLOSE_SAVE_RETRY_MAX_ATTEMPTS) {
+          ctx.logger.error('Error conn close, giving up after %d attempts:', attempt, err);
+          return;
+        }
+        const delay = getCloseSaveRetryDelay(attempt);
+        ctx.logger.warn('Error conn close, attempt %d, next in %d ms:', attempt, delay, err);
+        yield utils.sleep(delay);
+      }
+    }
+  }
+
+  /**
    *
    * @param ctx
    * @param conn
    * @param reason - the reason of the disconnection (either client or server-side)
+   * @param {object} [opt_closeState] - kept across the retries of one close (see closeDocumentWithRetry).
+   *   The steps recorded in it are done and are not repeated: removing the presence also lowers the
+   *   connection counters, the removed locks are announced once, and the status callbacks reach the integrator.
    */
-  function* closeDocument(ctx, conn, reason) {
+  function* closeDocument(ctx, conn, reason, opt_closeState) {
+    const closeState = opt_closeState || {};
+
     ctx.logger.info('Connection closed or timed out: reason = %s', reason);
     let userLocks,
       reconnected = false,
@@ -2296,9 +2387,15 @@ exports.install = function (server, app, callbackFunction) {
     let localPresenceEmpty = false;
     let participantsTimestamp;
     const tmpUser = conn.user;
-    const isView = tmpUser.view;
+    if (!closeState.started) {
+      // as the close found them: a 'close' makes the editor a viewer, and its retry must still save as an editor
+      closeState.isView = tmpUser.view;
+      closeState.isCloseCoAuthoring = conn.isCloseCoAuthoring;
+      closeState.started = true; // last: a close that fails reading them reads them again
+    }
+    const isView = closeState.isView;
 
-    const isCloseCoAuthoringTmp = conn.isCloseCoAuthoring;
+    const isCloseCoAuthoringTmp = closeState.isCloseCoAuthoring;
     if (reason) {
       //Notify that participant has gone
       connections = _.reject(connections, el => {
@@ -2309,7 +2406,11 @@ exports.install = function (server, app, callbackFunction) {
       if (reconnected) {
         ctx.logger.info('reconnected');
       } else {
-        yield removePresence(ctx, conn);
+        if (!closeState.presenceRemoved) {
+          closeState.presenceCounters = closeState.presenceCounters || {};
+          yield removePresence(ctx, conn, closeState.presenceCounters);
+          closeState.presenceRemoved = true;
+        }
         hvals = yield editorData.getPresence(ctx, docId, connections);
         participantsTimestamp = Date.now();
         localPresenceEmpty = hvals.length <= 0;
@@ -2318,12 +2419,17 @@ exports.install = function (server, app, callbackFunction) {
         }
       }
     } else {
-      if (!conn.isCloseCoAuthoring && !isView) {
+      // a retry after the socket closed only finishes the save: the disconnect removed the presence
+      if (!isCloseCoAuthoringTmp && !isView && !closeState.madeViewer && !conn.disconnected) {
+        closeState.editorCounters = closeState.editorCounters || {};
+        yield updatePresenceCounters(ctx, conn, -1, closeState.editorCounters); // counted as an editor until now, as a viewer below
         modifyConnectionEditorToView(ctx, conn);
         conn.isCloseCoAuthoring = true;
-        yield addPresence(ctx, conn, true);
+        closeState.viewerCounters = closeState.viewerCounters || {};
+        yield addPresence(ctx, conn, true, closeState.viewerCounters);
         const sessionToken = yield fillJwtByConnection(ctx, conn);
         sendDataRefreshToken(ctx, conn, sessionToken);
+        closeState.madeViewer = true;
       }
     }
 
@@ -2367,8 +2473,12 @@ exports.install = function (server, app, callbackFunction) {
           }
         }
         //Release locks
-        userLocks = yield removeUserLocks(ctx, docId, conn.user.id);
-        if (0 < userLocks.length) {
+        // kept for a retry: once removed, the locks are no longer in editorData to be found again
+        if (!closeState.userLocks) {
+          closeState.userLocks = yield removeUserLocks(ctx, docId, conn.user.id);
+        }
+        userLocks = closeState.userLocks;
+        if (0 < userLocks.length && !closeState.userLocksReleased) {
           //todo send nothing in case of close document
           //sendReleaseLock(conn, userLocks);
           yield publish(
@@ -2378,6 +2488,7 @@ exports.install = function (server, app, callbackFunction) {
             conn.user.id
           );
         }
+        closeState.userLocksReleased = true;
 
         // For this user, remove the Lock from the document
         yield* checkEndAuthLock(ctx, true, false, docId, conn.user.id);
@@ -2396,11 +2507,12 @@ exports.install = function (server, app, callbackFunction) {
             const noDelay = !reason || getIsShutdown();
             yield createSaveTimer(ctx, docId, tmpUser.idOriginal, userIndex, user_lcid, undefined, noDelay);
           } else if (needSendStatus) {
-            yield* cleanDocumentOnExitNoChanges(ctx, docId, tmpUser.idOriginal, userIndex);
+            closeState.closeStatus = closeState.closeStatus || {};
+            yield* cleanDocumentOnExitNoChanges(ctx, docId, tmpUser.idOriginal, userIndex, undefined, undefined, closeState.closeStatus);
           } else {
             yield* cleanDocumentOnExit(ctx, docId, false, userIndex);
           }
-        } else if (needSendStatus) {
+        } else if (needSendStatus && !closeState.outStatusSent) {
           yield sendStatusDocument(
             ctx,
             docId,
@@ -2408,10 +2520,12 @@ exports.install = function (server, app, callbackFunction) {
             new commonDefines.OutputAction(commonDefines.c_oAscUserAction.Out, tmpUser.idOriginal),
             userIndex
           );
+          closeState.outStatusSent = true;
         }
       } else {
         if (localPresenceEmpty) {
-          yield* cleanDocumentAfterFinalViewerExit(ctx, docId);
+          const left = yield hasChanges(ctx, docId); // GC no longer sees the document: save what a dead editor left
+          yield left ? createSaveTimer(ctx, docId, null, null, null, undefined, true, true) : co(cleanDocumentAfterFinalViewerExit(ctx, docId));
         }
       }
       const sessionType = isView ? 'view' : 'edit';
@@ -2788,10 +2902,10 @@ exports.install = function (server, app, callbackFunction) {
     return name;
   }
   function isEditMode(permissions, mode) {
-    //like this.api.asc_setViewMode(!this.appOptions.isEdit && !this.appOptions.isRestrictedEdit);
-    //https://github.com/ONLYOFFICE/web-apps/blob/4a7879b4f88f315fe94d9f7d97c0ed8aa9f82221/apps/documenteditor/main/app/controller/Main.js#L1743
-    //todo permissions in embed editor
-    //https://github.com/ONLYOFFICE/web-apps/blob/72b8350c71e7b314b63b8eec675e76156bb4a2e4/apps/documenteditor/forms/app/controller/ApplicationController.js#L627
+    // this is the ceiling of rights taken from the token, not a copy of any client formula
+    // the client may only lower it, by sending mode 'view' or by calling asc_setCanSendChanges, and the server sees only the first
+    // every client condition that allows writing to the server must stay a subset of this
+    //todo the ceiling ignores editorType and fileType, so fillForms and review count even for editors that do not support them
     return (
       (!mode || mode !== 'view') &&
       (!permissions || permissions.edit !== false || permissions.review === true || permissions.comment === true || permissions.fillForms === true)
@@ -3026,21 +3140,23 @@ exports.install = function (server, app, callbackFunction) {
     const tenTokenRequiredParams = ctx.getCfg('services.CoAuthoring.server.tokenRequiredParams', cfgTokenRequiredParams);
 
     //TODO: Do authorization etc. check md5 or query db
-    ctx.logger.debug('auth time: %d', data.time);
+    ctx.logger.debug('auth time: %d; requestedMode = %s; format = %s', data.time, data.mode, data.openCmd?.format);
     if (data.token && data.user) {
       // only taken from a validated token, never from the client message
       delete data.referenceData;
       delete data.fileName;
       ctx.setUserId(data.user.id);
       const [licenseInfo] = yield tenantManager.getTenantLicense(ctx);
-      let isDecoded = false;
+      let isSessionAuth = false;
+      // the url a verified token carried; only that url may be opened as an authorized request
+      let signedUrl;
+      let signedFileType;
       //check jwt
       const token = data.jwtSession || data.jwtOpen;
       if (tenTokenEnableBrowser || token) {
-        const secretType = data.jwtSession ? commonDefines.c_oAscSecretType.Session : commonDefines.c_oAscSecretType.Browser;
-        const checkJwtRes = yield checkJwt(ctx, token, secretType);
+        const purpose = data.jwtSession ? constants.JWT_PURPOSE_EDITOR_SESSION : constants.JWT_PURPOSE_BROWSER_OPEN;
+        const checkJwtRes = yield checkJwt(ctx, token, purpose);
         if (checkJwtRes.decoded) {
-          isDecoded = true;
           const decoded = checkJwtRes.decoded;
           let fillDataFromJwtRes = false;
           if (wopiClient.isWopiJwtToken(decoded)) {
@@ -3049,10 +3165,15 @@ exports.install = function (server, app, callbackFunction) {
           } else if (decoded.editorConfig && undefined !== decoded.editorConfig.ds_sessionTimeConnect) {
             //reconnection
             fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
+            isSessionAuth = true;
+            // a session token carries the url signed at open; one issued without it leaves the client url unsigned
+            signedUrl = decoded.document?.url;
+            signedFileType = decoded.document?.fileType;
           } else if (decoded.version) {
             //version required, but maybe add new type like jwtSession?
             //version history
             fillDataFromJwtRes = fillVersionHistoryFromJwt(ctx, decoded, data);
+            signedUrl = data.openCmd?.url;
           } else {
             //opening
             const validationErr = validateAuthToken(data, decoded);
@@ -3068,6 +3189,8 @@ exports.install = function (server, app, callbackFunction) {
                 fillDataFromJwtRes = fillDataFromJwt(ctx, decoded, data);
               }
             }
+            signedUrl = decoded.document?.url;
+            signedFileType = decoded.document?.fileType;
           }
           if (!fillDataFromJwtRes) {
             ctx.logger.warn('fillDataFromJwt return false');
@@ -3088,6 +3211,12 @@ exports.install = function (server, app, callbackFunction) {
       const docId = data.docid;
       const user = data.user;
 
+      //todo minimize select calls on opening
+      const result = yield taskResult.select(ctx, docId);
+      const resultRow = result.length > 0 ? result[0] : null;
+      if (isSessionAuth) {
+        data.documentCallbackUrl = getSessionCallback(ctx, resultRow, user.indexUser);
+      }
       let wopiParams = null,
         wopiParamsFull = null,
         openedAtStr;
@@ -3101,13 +3230,12 @@ exports.install = function (server, app, callbackFunction) {
       if (data.openCmd) {
         cmd = new commonDefines.InputCommand(data.openCmd);
         cmd.setDocId(docId);
-        if (isDecoded) {
+        // an authorized request skips the private-address filter and carries the outbox token, so it must mean
+        // "this url was signed", not "some token verified"
+        if (signedUrl && signedUrl === cmd.getUrl()) {
           cmd.setWithAuthorization(true);
         }
       }
-      //todo minimize select calls on opening
-      const result = yield taskResult.select(ctx, docId);
-      const resultRow = result.length > 0 ? result[0] : null;
       if (wopiParams) {
         if (resultRow && resultRow.callback) {
           wopiParamsFull = wopiClient.parseWopiCallback(ctx, data.documentCallbackUrl, resultRow.callback);
@@ -3189,7 +3317,10 @@ exports.install = function (server, app, callbackFunction) {
       conn.docId = data.docid;
       conn.referenceData = data.referenceData;
       conn.fileName = data.fileName;
+      conn.signedUrl = signedUrl;
+      conn.signedFileType = signedFileType;
       conn.permissions = data.permissions;
+      conn.mode = data.mode;
       conn.user = {
         id: curUserId,
         idOriginal: curUserIdOriginal,
@@ -4129,7 +4260,8 @@ exports.install = function (server, app, callbackFunction) {
             customization: licenseInfo.customization,
             advancedApi: licenseInfo.advancedApi
           },
-          aiPluginSettings: pluginSettings
+          aiPluginSettings: pluginSettings,
+          allowLocalNetworkAccess: getAllowLocalNetworkAccess(ctx)
         });
         ctx.logger.info('_checkLicense end');
       } catch (err) {
@@ -4443,7 +4575,7 @@ exports.install = function (server, app, callbackFunction) {
           if (constants.CONN_CLOSED === conn.conn.readyState) {
             ctx.logger.error('expireDoc connection closed');
           }
-          yield updatePresence(ctx, conn);
+          yield updatePresence(ctx, conn).catch(err => ctx.logger.error('expireDoc updatePresence error (refreshing the others):', err));
           if (utils.isLiveViewer(conn)) {
             countLiveViewByShard++;
             tenant.countLiveViewByShard++;
@@ -4455,14 +4587,13 @@ exports.install = function (server, app, callbackFunction) {
             tenant.countEditByShard++;
           }
         }
+        yield absentUsers.release(connections, editorData, publish);
         for (const tenantId in tenants) {
           if (Object.hasOwn(tenants, tenantId)) {
             ctx.setTenant(tenantId);
             const tenant = tenants[tenantId];
             yield* collectStats(ctx, tenant.countEditByShard, tenant.countLiveViewByShard, tenant.countViewByShard);
-            yield editorStat.setEditorConnectionsCountByShard(ctx, SHARD_ID, tenant.countEditByShard);
-            yield editorStat.setLiveViewerConnectionsCountByShard(ctx, SHARD_ID, tenant.countLiveViewByShard);
-            yield editorStat.setViewerConnectionsCountByShard(ctx, SHARD_ID, tenant.countViewByShard);
+            yield shardConnectionCounts.set(editorStat, ctx, tenant.countEditByShard, tenant.countLiveViewByShard, tenant.countViewByShard);
             if (clientStatsD) {
               //todo with multitenant
               const countEdit = yield editorStat.getEditorConnectionsCount(ctx, connections);
@@ -4480,9 +4611,7 @@ exports.install = function (server, app, callbackFunction) {
           aggregationCtx.init(tenantManager.getDefautTenant(), ctx.docId, ctx.userId);
           //yield ctx.initTenantCache();//no need
           yield* collectStats(aggregationCtx, countEditByShard, countLiveViewByShard, countViewByShard);
-          yield editorStat.setEditorConnectionsCountByShard(aggregationCtx, SHARD_ID, countEditByShard);
-          yield editorStat.setLiveViewerConnectionsCountByShard(aggregationCtx, SHARD_ID, countLiveViewByShard);
-          yield editorStat.setViewerConnectionsCountByShard(aggregationCtx, SHARD_ID, countViewByShard);
+          yield shardConnectionCounts.set(editorStat, aggregationCtx, countEditByShard, countLiveViewByShard, countViewByShard);
         }
         ctx.initDefault();
       } catch (err) {
@@ -4556,23 +4685,13 @@ exports.install = function (server, app, callbackFunction) {
       ];
       const requestPromises = tables.map(table => isSchemaCompatible(table));
 
-      Promise.all(requestPromises).then(
-        checkResult => {
-          if (checkResult.includes(false)) {
-            return;
-          }
-          editorData
-            .connect()
-            .then(() => editorStat.connect())
-            .then(() => callbackFunction())
-            .catch(err => {
-              operationContext.global.logger.error('editorData error:', err);
-            });
-        },
-        error => operationContext.global.logger.error('getTableColumns error:', error)
-      );
+      installStartup.finish(Promise.all(requestPromises), {editorData, editorStat});
     });
   });
+};
+exports.cancelStartup = function () {
+  startupAttempt?.cancel();
+  startupAttempt = undefined;
 };
 exports.setLicenseInfo = async function (globalCtx, data, original) {
   tenantManager.setDefLicense(data, original);
@@ -4644,6 +4763,24 @@ exports.healthCheck = function (req, res) {
     }
   });
 };
+// the carrier and the two routing keys are transport, not command input: proxyCommand adds the shard key on the internal hop, so it can never be signed
+const COMMAND_TRANSPORT_FIELDS = new Set(['token', constants.SHARD_KEY_API_NAME, constants.SHARD_KEY_WOPI_NAME]);
+// A verified command must be exactly the token: every field here selects the action, so one that arrived on the wire without the token
+// naming the same value is refused by name rather than dropped, which would silently turn a valid-looking request into a different command.
+// The comparison is against the wire view, taken before the merge, because the merge has already let the signed value win by then.
+function unsignedCommandFields(authRes) {
+  const signed = authRes.signedParams || {};
+  const names = [];
+  for (const name of Object.keys(authRes.wireParams || {})) {
+    if (COMMAND_TRANSPORT_FIELDS.has(name)) {
+      continue;
+    }
+    if (!Object.prototype.hasOwnProperty.call(signed, name) || !isDeepStrictEqual(authRes.wireParams[name], signed[name])) {
+      names.push(name);
+    }
+  }
+  return names;
+}
 function validateInputParams(ctx, authRes, command) {
   const commandsWithoutKey = ['version', 'license', 'getForgottenList'];
   const isValidWithoutKey = commandsWithoutKey.includes(command.c);
@@ -4718,17 +4855,13 @@ async function proxyCommand(ctx, req, params) {
   }
   ctx.logger.info('commandFromServer proxy request with "key" to correctly process commands in sharded cluster to url:%s', url);
   //isInJwtToken is true because 'command' is always internal
-  return await utils.postRequestPromise(
-    ctx,
-    url,
-    req.body,
-    null,
-    req.body.length,
-    tenCallbackRequestTimeout,
-    undefined,
-    tenTokenEnableRequestInbox,
-    req.headers
-  );
+  return await utils.postRequestPromise(ctx, url, {
+    data: req.body,
+    dataSize: req.body.length,
+    timeout: tenCallbackRequestTimeout,
+    isInJwtToken: tenTokenEnableRequestInbox,
+    headers: req.headers
+  });
 }
 /**
  * Server commands handler.
@@ -4870,11 +5003,18 @@ exports.commandFromServer = function (req, res) {
       ctx.initFromRequest(req);
       yield ctx.initTenantCache();
       ctx.logger.info('commandFromServer start');
-      const authRes = yield getRequestParams(ctx, req);
+      const authRes = yield getRequestParams(ctx, req, constants.JWT_PURPOSE_COMMAND);
       const params = authRes.params;
+      const unsigned = authRes.isDecoded ? unsignedCommandFields(authRes) : [];
       // Key is document id
       output.key = params.key;
-      output.error = validateInputParams(ctx, authRes, params);
+      if (unsigned.length > 0) {
+        // only the names, never the values, and only the first few: the list is attacker-sized
+        ctx.logger.warn('commandFromServer refused: %d field(s) did not come from the token: %j', unsigned.length, unsigned.slice(0, 10));
+        output.error = commonDefines.c_oAscServerCommandErrors.Token;
+      } else {
+        output.error = validateInputParams(ctx, authRes, params);
+      }
       if (output.error === commonDefines.c_oAscServerCommandErrors.NoError) {
         if (params.key && !req.query[constants.SHARD_KEY_API_NAME] && !req.query[constants.SHARD_KEY_WOPI_NAME] && process.env.DEFAULT_SHARD_KEY) {
           postRes = yield proxyCommand(ctx, req, params);
@@ -4899,6 +5039,12 @@ exports.commandFromServer = function (req, res) {
       ctx.logger.info('commandFromServer end : %s', outputBuffer);
     }
   });
+};
+
+exports.close = async function () {
+  socketIoClosing = true;
+  await io?.close?.();
+  await shardConnectionCounts.clear(editorStat);
 };
 
 exports.shutdown = function (req, res) {

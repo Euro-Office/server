@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -52,8 +67,12 @@ const cfgActiveQueueDelayed = constants.ACTIVEMQ_QUEUE_PREFIX + config.get('acti
 function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAddResponseReceive, isEmitDead, isAddDelayed, callback) {
   return co(function* () {
     let e = null;
+    let conn = null;
+    let connectionLost = false;
+    const isConnectionInUse = () => !connectionLost && !taskqueue.isClose && taskqueue.connection === conn;
     try {
-      const conn = yield rabbitMQCore.connetPromise(() => {
+      conn = yield rabbitMQCore.connetPromise(() => {
+        connectionLost = true;
         clear(taskqueue);
         if (!taskqueue.isClose) {
           setTimeout(() => {
@@ -62,7 +81,6 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
         }
       });
       taskqueue.connection = conn;
-      let bAssertTaskQueue = false;
       const optionsTaskQueueDefault = {
         messageTtl: cfgQueueRetentionPeriod * 1000,
         deadLetterExchange: cfgRabbitExchangeConvertDead.name
@@ -71,80 +89,98 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
         {...optionsTaskQueueDefault, ...cfgRabbitQueueConvertTask.options},
         cfgRabbitQueueConvertTask.name
       );
-      if (isAddTask) {
-        taskqueue.channelConvertTask = yield rabbitMQCore.createConfirmChannelPromise(conn);
-        yield rabbitMQCore.assertQueuePromise(taskqueue.channelConvertTask, cfgRabbitQueueConvertTask.name, optionsTaskQueue);
-        bAssertTaskQueue = true;
-      }
-      let bAssertResponseQueue = false;
-      if (isAddResponse) {
-        taskqueue.channelConvertResponse = yield rabbitMQCore.createConfirmChannelPromise(conn);
-        const filteredResponseOptions = rabbitMQCore.filterQueueOptions(
-          {...cfgRabbitQueueConvertResponse.options},
-          cfgRabbitQueueConvertResponse.name
-        );
-        yield rabbitMQCore.assertQueuePromise(taskqueue.channelConvertResponse, cfgRabbitQueueConvertResponse.name, filteredResponseOptions);
-        bAssertResponseQueue = true;
-      }
+      const optionsResponseQueue = rabbitMQCore.filterQueueOptions({...cfgRabbitQueueConvertResponse.options}, cfgRabbitQueueConvertResponse.name);
       const optionsReceive = {noAck: false};
+      // How to set up each channel once it is created.  At connect, a queue that
+      // an earlier channel declared is not declared again.
+      const setups = [];
+      if (isAddTask) {
+        setups.push({
+          field: 'channelConvertTask',
+          confirm: true,
+          *setup(channel) {
+            yield rabbitMQCore.assertQueuePromise(channel, cfgRabbitQueueConvertTask.name, optionsTaskQueue);
+          }
+        });
+      }
+      if (isAddResponse) {
+        setups.push({
+          field: 'channelConvertResponse',
+          confirm: true,
+          *setup(channel) {
+            yield rabbitMQCore.assertQueuePromise(channel, cfgRabbitQueueConvertResponse.name, optionsResponseQueue);
+          }
+        });
+      }
       if (isAddTaskReceive) {
-        taskqueue.channelConvertTaskReceive = yield rabbitMQCore.createChannelPromise(conn);
-        taskqueue.channelConvertTaskReceive.prefetch(1);
-        if (!bAssertTaskQueue) {
-          yield rabbitMQCore.assertQueuePromise(taskqueue.channelConvertTaskReceive, cfgRabbitQueueConvertTask.name, optionsTaskQueue);
-        }
-        yield rabbitMQCore.consumePromise(
-          taskqueue.channelConvertTaskReceive,
-          cfgRabbitQueueConvertTask.name,
-          message => {
-            co(function* () {
-              const ack = function () {
-                taskqueue.channelConvertTaskReceive && taskqueue.channelConvertTaskReceive.ack(message);
-              };
-              const redelivered = yield* pushBackRedeliveredRabbit(taskqueue, message, ack);
-              if (!redelivered) {
-                if (message) {
-                  taskqueue.emit('task', message.content.toString(), ack);
-                }
-              }
-            });
-          },
-          optionsReceive
-        );
+        setups.push({
+          field: 'channelConvertTaskReceive',
+          confirm: false,
+          *setup(channel, isReopen) {
+            channel.prefetch(1);
+            if (isReopen || !isAddTask) {
+              yield rabbitMQCore.assertQueuePromise(channel, cfgRabbitQueueConvertTask.name, optionsTaskQueue);
+            }
+            yield rabbitMQCore.consumePromise(
+              channel,
+              cfgRabbitQueueConvertTask.name,
+              message => {
+                co(function* () {
+                  // Settle only on the channel that delivered the message: a
+                  // conversion can outlive its channel, and an unknown delivery
+                  // tag would close the channel that replaced it.
+                  const ack = function () {
+                    settleOnChannel(taskqueue, 'channelConvertTaskReceive', channel, () => channel.ack(message));
+                  };
+                  // Gives the task back to the broker, which delivers it again:
+                  // used when its result could not be sent.
+                  const nack = function () {
+                    settleOnChannel(taskqueue, 'channelConvertTaskReceive', channel, () => channel.nack(message, false, true));
+                  };
+                  const redelivered = yield* pushBackRedeliveredRabbit(taskqueue, message, ack, nack);
+                  if (!redelivered) {
+                    if (message) {
+                      taskqueue.emit('task', message.content.toString(), ack, nack);
+                    }
+                  }
+                });
+              },
+              optionsReceive
+            );
+          }
+        });
       }
       if (isAddResponseReceive) {
-        taskqueue.channelConvertResponseReceive = markClosedOnClose(yield rabbitMQCore.createChannelPromise(conn));
-        if (!bAssertResponseQueue) {
-          const filteredResponseOptions = rabbitMQCore.filterQueueOptions(
-            {...cfgRabbitQueueConvertResponse.options},
-            cfgRabbitQueueConvertResponse.name
-          );
-          yield rabbitMQCore.assertQueuePromise(taskqueue.channelConvertResponseReceive, cfgRabbitQueueConvertResponse.name, filteredResponseOptions);
-        }
-        yield rabbitMQCore.consumePromise(
-          taskqueue.channelConvertResponseReceive,
-          cfgRabbitQueueConvertResponse.name,
-          message => {
-            if (message) {
-              // Settle only on the channel that delivered the message.  A final save
-              // can take long enough for a reconnect: the broker has then requeued
-              // the message, and an unknown delivery tag would close the new channel.
-              const channel = taskqueue.channelConvertResponseReceive;
-              const isLive = () => null != channel && !channel.isClosed && channel === taskqueue.channelConvertResponseReceive;
-              taskqueue.emit(
-                'response',
-                message.content.toString(),
-                () => {
-                  if (isLive()) {
-                    channel.ack(message);
-                  }
-                },
-                isLive
-              );
+        setups.push({
+          field: 'channelConvertResponseReceive',
+          confirm: false,
+          *setup(channel, isReopen) {
+            if (isReopen || !isAddResponse) {
+              yield rabbitMQCore.assertQueuePromise(channel, cfgRabbitQueueConvertResponse.name, optionsResponseQueue);
             }
-          },
-          optionsReceive
-        );
+            yield rabbitMQCore.consumePromise(
+              channel,
+              cfgRabbitQueueConvertResponse.name,
+              message => {
+                if (message) {
+                  // Settle only on the channel that delivered the message.  A final save
+                  // can take long enough for a reconnect: the broker has then requeued
+                  // the message, and an unknown delivery tag would close the new channel.
+                  const isLive = () => isLiveChannel(taskqueue, 'channelConvertResponseReceive', channel);
+                  taskqueue.emit(
+                    'response',
+                    message.content.toString(),
+                    () => {
+                      settleOnChannel(taskqueue, 'channelConvertResponseReceive', channel, () => channel.ack(message));
+                    },
+                    isLive
+                  );
+                }
+              },
+              optionsReceive
+            );
+          }
+        });
       }
       if (isAddDelayed) {
         const optionsDelayedQueueDefault = {
@@ -154,61 +190,198 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
           {...optionsDelayedQueueDefault, ...cfgRabbitQueueDelayed.options},
           cfgRabbitQueueDelayed.name
         );
-        taskqueue.channelDelayed = yield rabbitMQCore.createConfirmChannelPromise(conn);
-        yield rabbitMQCore.assertQueuePromise(taskqueue.channelDelayed, cfgRabbitQueueDelayed.name, optionsDelayedQueue);
+        setups.push({
+          field: 'channelDelayed',
+          confirm: true,
+          *setup(channel) {
+            yield rabbitMQCore.assertQueuePromise(channel, cfgRabbitQueueDelayed.name, optionsDelayedQueue);
+          }
+        });
       }
       if (isEmitDead) {
-        taskqueue.channelConvertDead = markClosedOnClose(yield rabbitMQCore.createChannelPromise(conn));
-        yield rabbitMQCore.assertExchangePromise(
-          taskqueue.channelConvertDead,
-          cfgRabbitExchangeConvertDead.name,
-          'fanout',
-          cfgRabbitExchangeConvertDead.options
-        );
-        const filteredDeadOptions = rabbitMQCore.filterQueueOptions({...cfgRabbitQueueConvertDead.options}, cfgRabbitQueueConvertDead.name);
-        const queue = yield rabbitMQCore.assertQueuePromise(taskqueue.channelConvertDead, cfgRabbitQueueConvertDead.name, filteredDeadOptions);
+        setups.push({
+          field: 'channelConvertDead',
+          confirm: false,
+          *setup(channel) {
+            yield rabbitMQCore.assertExchangePromise(channel, cfgRabbitExchangeConvertDead.name, 'fanout', cfgRabbitExchangeConvertDead.options);
+            const filteredDeadOptions = rabbitMQCore.filterQueueOptions({...cfgRabbitQueueConvertDead.options}, cfgRabbitQueueConvertDead.name);
+            const queue = yield rabbitMQCore.assertQueuePromise(channel, cfgRabbitQueueConvertDead.name, filteredDeadOptions);
 
-        taskqueue.channelConvertDead.bindQueue(queue, cfgRabbitExchangeConvertDead.name, '');
-        yield rabbitMQCore.consumePromise(
-          taskqueue.channelConvertDead,
-          queue,
-          message => {
-            if (null != taskqueue.channelConvertDead) {
-              if (message) {
-                // Settle only on the channel that delivered the message (see the
-                // response consumer).
-                const channel = taskqueue.channelConvertDead;
-                const isLive = () => null != channel && !channel.isClosed && channel === taskqueue.channelConvertDead;
-                taskqueue.emit(
-                  'dead',
-                  message.content.toString(),
-                  () => {
-                    if (isLive()) {
-                      channel.ack(message);
-                    }
-                  },
-                  () => {
-                    if (isLive()) {
-                      channel.nack(message, false, true);
-                    }
-                  },
-                  isLive
-                );
-              }
-            }
-          },
-          {noAck: false}
-        );
+            channel.bindQueue(queue, cfgRabbitExchangeConvertDead.name, '');
+            yield rabbitMQCore.consumePromise(
+              channel,
+              queue,
+              message => {
+                if (null != taskqueue.channelConvertDead) {
+                  if (message) {
+                    // Settle only on the channel that delivered the message (see the
+                    // response consumer).
+                    const isLive = () => isLiveChannel(taskqueue, 'channelConvertDead', channel);
+                    taskqueue.emit(
+                      'dead',
+                      message.content.toString(),
+                      () => {
+                        settleOnChannel(taskqueue, 'channelConvertDead', channel, () => channel.ack(message));
+                      },
+                      () => {
+                        settleOnChannel(taskqueue, 'channelConvertDead', channel, () => channel.nack(message, false, true));
+                      },
+                      isLive
+                    );
+                  }
+                }
+              },
+              {noAck: false}
+            );
+          }
+        });
+      }
+      for (const channelSetup of setups) {
+        yield* openRabbitChannel(taskqueue, conn, isConnectionInUse, channelSetup, false);
       }
 
       //process messages received while reconnection time
       repeat(taskqueue);
     } catch (err) {
       e = err;
+      if (null != conn && isConnectionInUse()) {
+        // A channel failed during its setup.  Before every channel had an
+        // 'error' listener, this closed the connection and the reconnect tried
+        // again; keep it that way.
+        closeForReconnect(conn);
+      }
     }
     if (callback) {
       callback(e);
     }
+  });
+}
+// The broker can close one channel and keep the connection, for example when
+// a delivery stays unacknowledged longer than its consumer_timeout, or after a
+// channel-level protocol error.  amqplib then emits 'error' on that channel;
+// without a listener the error closes the whole connection, and the broker
+// requeues the unacknowledged deliveries of every channel, not only of the one
+// that failed.  So every channel gets a listener, and a channel the broker
+// closed is opened again on its own.  The broker already requeued that
+// channel's unacknowledged deliveries; their handlers see that through
+// isLiveChannel.
+function* openRabbitChannel(taskqueue, conn, isConnectionInUse, channelSetup, isReopen) {
+  const {field, confirm, setup} = channelSetup;
+  const channel = yield confirm ? rabbitMQCore.createConfirmChannelPromise(conn) : rabbitMQCore.createChannelPromise(conn);
+  // amqplib can handle the reply that opens the channel and the close of the
+  // whole connection from the same read before this resumes: the channel is
+  // then closed already, without a 'close' listener of ours.  Do not keep it:
+  // the reconnect opens every channel again, and until then publishes are
+  // kept in the stores.  A queue being closed is left as it was: it opens no
+  // channel again either way.
+  if (!taskqueue.isClose && !isConnectionInUse()) {
+    throw new Error(`[AMQP] connection lost while channel ${field} was opened`);
+  }
+  let isReady = false;
+  channel.on('error', err => {
+    operationContext.global.logger.warn('[AMQP] channel %s error: %s', field, err?.message);
+  });
+  channel.on('close', () => {
+    channel.isClosed = true;
+    if (taskqueue[field] !== channel) {
+      // Replaced, or cleared because the connection was lost.
+      return;
+    }
+    // Until the channel is open again, tasks and delayed retries are kept in
+    // the stores.  A publish with opt_requireConfirm fails instead, at once or,
+    // with opt_waitForChannel, if the channel is not back within CHANNEL_WAIT.
+    // The health check looks only at the dead-letter
+    // channel, so a short reopen of another channel does not fail it: a
+    // failed check could restart a pod that is about to recover.
+    taskqueue[field] = null;
+    if (isReady && isConnectionInUse()) {
+      // The connection closes its channels before it emits 'close' itself, so
+      // wait as long as a reconnect does, then check again.
+      setTimeout(() => {
+        reopenRabbitChannel(taskqueue, conn, isConnectionInUse, channelSetup);
+      }, rabbitMQCore.RECONNECT_TIMEOUT);
+    }
+    // A channel that closes during its setup fails that setup instead (below).
+  });
+  // Set before the setup: a consumer can be called as soon as it is registered.
+  taskqueue[field] = channel;
+  yield* setup(channel, isReopen);
+  // amqplib can handle the setup's last reply and a channel close from the
+  // same read before the setup resumes: the close handler then ran before
+  // isReady, and nothing would open the channel again.  Fail the setup, so
+  // the caller falls back to a full reconnect.
+  if (channel.isClosed) {
+    throw new Error(`[AMQP] channel ${field} closed during its setup`);
+  }
+  isReady = true;
+  return channel;
+}
+function reopenRabbitChannel(taskqueue, conn, isConnectionInUse, channelSetup) {
+  const {field} = channelSetup;
+  if (!isConnectionInUse() || null != taskqueue[field]) {
+    return;
+  }
+  co(function* () {
+    yield* openRabbitChannel(taskqueue, conn, isConnectionInUse, channelSetup, true);
+    operationContext.global.logger.warn('[AMQP] channel %s opened again', field);
+    repeat(taskqueue);
+  }).catch(err => {
+    if (!isConnectionInUse()) {
+      return;
+    }
+    // Fall back to a full reconnect, which opens every channel again.
+    operationContext.global.logger.error('[AMQP] channel %s could not be opened again, reconnecting: %s', field, err?.message);
+    closeForReconnect(conn);
+  });
+}
+// Closing the connection runs its 'close' handler, which reconnects and opens
+// every channel again.
+function closeForReconnect(conn) {
+  try {
+    conn.close(() => {});
+  } catch (err) {
+    // Already closing: its 'close' handler reconnects anyway.
+    operationContext.global.logger.warn('[AMQP] close for reconnect: %s', err?.message);
+  }
+}
+// A delivery can be settled only on the channel that delivered it, while that
+// channel is open and still in use.
+function isLiveChannel(taskqueue, field, channel) {
+  return null != channel && !channel.isClosed && channel === taskqueue[field];
+}
+// Settles a delivery on the channel that delivered it, if that channel is live.
+// After closeForReconnect, amqplib throws 'Connection closing' on every send
+// until the broker confirms the close, and only then emits 'close' on the
+// channels, so a channel can look live and still throw.  The broker requeues
+// the delivery when the connection closes, so the error is only logged: thrown
+// from an ack callback, it would end the process.
+function settleOnChannel(taskqueue, field, channel, settle) {
+  if (!isLiveChannel(taskqueue, field, channel)) {
+    return;
+  }
+  try {
+    settle();
+  } catch (err) {
+    operationContext.global.logger.warn('[AMQP] channel %s: delivery not settled, the broker requeues it: %s', field, err?.message);
+  }
+}
+// How long a publish with opt_waitForChannel waits for its channel to be
+// opened again.  A channel the broker closed is opened again after
+// RECONNECT_TIMEOUT.
+const CHANNEL_WAIT = 5000;
+const CHANNEL_WAIT_STEP = 100;
+// Resolves when the channel is open, the queue is closed, or after CHANNEL_WAIT.
+function waitForChannel(taskqueue, field) {
+  return new Promise(resolve => {
+    let steps = Math.ceil(CHANNEL_WAIT / CHANNEL_WAIT_STEP);
+    const check = () => {
+      if (null != taskqueue[field] || taskqueue.isClose || steps-- <= 0) {
+        resolve();
+      } else {
+        setTimeout(check, CHANNEL_WAIT_STEP);
+      }
+    };
+    check();
   });
 }
 function initActive(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAddResponseReceive, isEmitDead, isAddDelayed, callback) {
@@ -371,15 +544,6 @@ function initActive(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
     }
   });
 }
-// A consumer channel can close on its own (consumer timeout, a channel
-// error) while the connection stays up; the broker then requeues its unacked
-// deliveries.  Mark it, so that their handlers know.
-function markClosedOnClose(channel) {
-  channel.on('close', () => {
-    channel.isClosed = true;
-  });
-  return channel;
-}
 function clear(taskqueue) {
   taskqueue.channelConvertTask = null;
   taskqueue.channelConvertTaskReceive = null;
@@ -401,23 +565,49 @@ function clear(taskqueue) {
   taskqueue.channelConvertResponseData = {};
   taskqueue.channelDelayedData = {};
 }
-function* pushBackRedeliveredRabbit(taskqueue, message, ack) {
+function* pushBackRedeliveredRabbit(taskqueue, message, ack, nack) {
   if (message?.fields?.redelivered) {
+    // The broker's copy is acknowledged only after the broker confirmed what
+    // replaces it: the copy at the tail of the queue, or the error response.
+    // If that send fails, the task goes back to the broker instead.
+    let send = null;
     try {
       operationContext.global.logger.warn('checkRedelivered redelivered data=%j', message);
       //remove current task and add new into tail of queue to remove redelivered flag
       const data = message.content.toString();
       const redeliveredCount = message.properties.headers['x-redelivered-count'];
       if (!redeliveredCount || redeliveredCount < cfgMaxRedeliveredCount) {
-        message.properties.headers['x-redelivered-count'] = redeliveredCount ? redeliveredCount + 1 : 1;
-        yield addTaskString(taskqueue, data, message.properties.priority, undefined, message.properties.headers);
+        const headers = {...message.properties.headers, 'x-redelivered-count': redeliveredCount ? redeliveredCount + 1 : 1};
+        send = () => addTaskString(taskqueue, data, message.properties.priority, undefined, headers, true, true);
       } else if (taskqueue.simulateErrorResponse) {
-        yield taskqueue.addResponse(taskqueue.simulateErrorResponse(data));
+        const response = taskqueue.simulateErrorResponse(data);
+        send = () => taskqueue.addResponse(response, true, true);
       }
     } catch (err) {
+      // A task that cannot be read is dropped, as before.
       operationContext.global.logger.error('checkRedelivered error:', err);
-    } finally {
+    }
+    let isSent = true;
+    if (send) {
+      const start = Date.now();
+      try {
+        yield send();
+      } catch (err) {
+        isSent = false;
+        operationContext.global.logger.error('checkRedelivered send error, the task goes back to the broker:', err);
+        // The broker delivers a nacked task again at once.  If it refuses the
+        // send while the channel is up, wait as long as for a closed channel,
+        // so that a task at its limit is not sent round in a tight loop.
+        const left = CHANNEL_WAIT - (Date.now() - start);
+        if (left > 0) {
+          yield new Promise(resolve => setTimeout(resolve, left));
+        }
+      }
+    }
+    if (isSent) {
       ack();
+    } else {
+      nack();
     }
     return true;
   }
@@ -445,16 +635,21 @@ function repeat(taskqueue) {
   //repeat addTask because they are lost after the reconnection
   //unlike unconfirmed task will come again
   //acknowledge data after reconnect raises an exception 'PRECONDITION_FAILED - unknown delivery tag'
-  for (let i = 0; i < taskqueue.addTaskStore.length; ++i) {
-    const elem = taskqueue.addTaskStore[i];
-    addTask(taskqueue, elem.task, elem.priority, () => {}, elem.expiration, elem.headers);
+  //a store is kept until its own channel is open (one channel can be opened again alone)
+  if (null != taskqueue.channelConvertTask) {
+    for (let i = 0; i < taskqueue.addTaskStore.length; ++i) {
+      const elem = taskqueue.addTaskStore[i];
+      addTask(taskqueue, elem.task, elem.priority, () => {}, elem.expiration, elem.headers);
+    }
+    taskqueue.addTaskStore.length = 0;
   }
-  taskqueue.addTaskStore.length = 0;
-  for (let i = 0; i < taskqueue.addDelayedStore.length; ++i) {
-    const elem = taskqueue.addDelayedStore[i];
-    addDelayed(taskqueue, elem.task, elem.ttl, () => {});
+  if (null != taskqueue.channelDelayed) {
+    for (let i = 0; i < taskqueue.addDelayedStore.length; ++i) {
+      const elem = taskqueue.addDelayedStore[i];
+      addDelayed(taskqueue, elem.task, elem.ttl, () => {});
+    }
+    taskqueue.addDelayedStore.length = 0;
   }
-  taskqueue.addDelayedStore.length = 0;
 }
 function addTaskRabbit(taskqueue, content, priority, callback, opt_expiration, opt_headers) {
   const options = {persistent: true, priority};
@@ -476,8 +671,17 @@ function addTaskActive(taskqueue, content, priority, callback, opt_expiration, _
     taskqueue.channelConvertTaskData[delivery.id] = callback;
   }
 }
-function addTaskString(taskqueue, task, priority, opt_expiration, opt_headers) {
-  //todo confirmation mode
+// opt_requireConfirm and opt_waitForChannel: as for addResponse.  Without
+// opt_requireConfirm, a task is kept in memory while its channel is closed.
+function addTaskString(taskqueue, task, priority, opt_expiration, opt_headers, opt_requireConfirm, opt_waitForChannel) {
+  return co(function* () {
+    if (opt_requireConfirm && opt_waitForChannel && null == taskqueue.channelConvertTask) {
+      yield waitForChannel(taskqueue, 'channelConvertTask');
+    }
+    yield addTaskStringNow(taskqueue, task, priority, opt_expiration, opt_headers, opt_requireConfirm);
+  });
+}
+function addTaskStringNow(taskqueue, task, priority, opt_expiration, opt_headers, opt_requireConfirm) {
   return new Promise((resolve, reject) => {
     const content = Buffer.from(task);
     if (null != taskqueue.channelConvertTask) {
@@ -495,6 +699,8 @@ function addTaskString(taskqueue, task, priority, opt_expiration, opt_headers) {
         opt_expiration,
         opt_headers
       );
+    } else if (opt_requireConfirm) {
+      reject(new Error('Task channel is unavailable; task was not persisted'));
     } else {
       taskqueue.addTaskStore.push({task: content, priority, expiration: opt_expiration, headers: opt_headers});
       resolve();
@@ -652,8 +858,22 @@ TaskQueueRabbitMQ.prototype.addTask = function (task, priority, opt_expiration, 
   task.setVisibilityTimeout(cfgVisibilityTimeout);
   return addTaskString(this, JSON.stringify(task), priority, opt_expiration);
 };
-TaskQueueRabbitMQ.prototype.addResponse = function (task, opt_requireConfirm) {
+/**
+ * A send on an open channel always waits for the broker's confirm, and fails if the broker refuses it.
+ * The flags only say what happens while the channel is closed (in a reconnect, or opened again alone).
+ * @param {boolean} [opt_requireConfirm] fail, instead of resolving without sending anything
+ * @param {boolean} [opt_waitForChannel] with opt_requireConfirm: first wait up to CHANNEL_WAIT for the channel
+ */
+TaskQueueRabbitMQ.prototype.addResponse = function (task, opt_requireConfirm, opt_waitForChannel) {
   const t = this;
+  return co(function* () {
+    if (opt_requireConfirm && opt_waitForChannel && null == t.channelConvertResponse) {
+      yield waitForChannel(t, 'channelConvertResponse');
+    }
+    yield addResponseNow(t, task, opt_requireConfirm);
+  });
+};
+function addResponseNow(t, task, opt_requireConfirm) {
   return new Promise((resolve, reject) => {
     const content = Buffer.from(JSON.stringify(task));
     if (null != t.channelConvertResponse) {
@@ -670,7 +890,9 @@ TaskQueueRabbitMQ.prototype.addResponse = function (task, opt_requireConfirm) {
       resolve();
     }
   });
-};
+}
+// opt_requireConfirm: as for addResponse, without a wait.  Without it, a retry
+// is kept in memory while its channel is closed.
 TaskQueueRabbitMQ.prototype.addDelayed = function (task, ttl, opt_requireConfirm) {
   const t = this;
   return new Promise((resolve, reject) => {
@@ -730,5 +952,7 @@ TaskQueueRabbitMQ.prototype.closeOrWait = function () {
 TaskQueueRabbitMQ.prototype.healthCheck = function () {
   return healthCheck(this);
 };
+
+TaskQueueRabbitMQ.CHANNEL_WAIT = CHANNEL_WAIT;
 
 module.exports = TaskQueueRabbitMQ;

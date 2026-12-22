@@ -10,16 +10,18 @@ const http = require('http');
 const os = require('os');
 const path = require('path');
 
-// Fake binaries: x2t crashes, except for the OOXML retry in FAKE_X2T=odf mode. docbuilder always crashes.
+// Fake binaries: x2t crashes, except for the OOXML retry in odf mode. docbuilder always crashes.
+// The mode is a file next to the binaries, because x2t only gets an allowlisted environment.
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'converter-report-'));
 const x2tPath = path.join(dir, 'x2t');
 const docbuilderPath = path.join(dir, 'docbuilder');
+const modePath = path.join(dir, 'mode');
 fs.writeFileSync(
   x2tPath,
   `#!/bin/sh
 echo "stdout with document text"
 to=$(sed -n 's:.*<m_sFileTo>\\([^<]*\\)</m_sFileTo>.*:\\1:p' "$1")
-case "$FAKE_X2T:$to" in
+case "$(cat "${modePath}" 2>/dev/null):$to" in
   odf:*.ooxml) echo ok > "$to"; exit 0 ;;
 esac
 kill -SEGV $$
@@ -72,7 +74,7 @@ const tagsOf = event => Object.fromEntries(Object.entries(event.tags).filter(([k
 describe('converter failure reports', () => {
   beforeEach(() => {
     events.length = 0;
-    delete process.env.FAKE_X2T;
+    fs.rmSync(modePath, {force: true});
   });
 
   afterAll(() => {
@@ -139,7 +141,7 @@ describe('converter failure reports', () => {
   });
 
   test('ODT writer crash recovered by the OOXML retry is still reported', async () => {
-    process.env.FAKE_X2T = 'odf';
+    fs.writeFileSync(modePath, 'odf');
     const res = await executeTask(
       'retry',
       {savekey: 'sk', outputformat: constants.AVS_OFFICESTUDIO_FILE_DOCUMENT_ODT},

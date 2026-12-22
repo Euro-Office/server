@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -32,8 +47,15 @@ const fs = require('fs');
 const log4js = require('log4js');
 const layouts = require('log4js/lib/layouts');
 const reporters = require('./reporters');
-const logConfigPath = config.get('log.filePath');
+const moduleReloader = require('./moduleReloader');
+
+// runtime.json is merged into the config module, so logger settings are taken from the base config the OS admin owns
+const baseConfig = moduleReloader.getBaseConfig() || config.util.toObject();
+const logConfigPath = baseConfig?.log?.filePath;
+const baseLogOptions = baseConfig?.log?.options;
 const logOptions = config.get('log.options');
+// a product allowlist kept in sync with the config schema, not a copy of the log4js level set
+const RUNTIME_LOG_LEVELS = new Set(['ALL', 'TRACE', 'DEBUG', 'INFO', 'WARN', 'ERROR', 'FATAL', 'OFF']);
 
 // https://stackoverflow.com/a/36643588
 const dateToJSONWithTZ = function (d) {
@@ -76,7 +98,7 @@ log4js.addLayout('patternWithTokens', cfg => {
   return layouts.patternLayout(pattern, tokens);
 });
 
-const cachedLogConfig = JSON.parse(fs.readFileSync(logConfigPath, 'utf8'));
+const cachedLogConfig = config.util.extendDeep(JSON.parse(fs.readFileSync(logConfigPath, 'utf8')), baseLogOptions || {});
 let curLogConfig = cachedLogConfig;
 
 function withReporterAppenders(logConfig) {
@@ -92,8 +114,34 @@ function withReporterAppenders(logConfig) {
   return {...logConfig, appenders: {...logConfig.appenders, ...reporterAppenders}, categories};
 }
 
+/**
+ * Keep only the log levels a runtime config may change, dropping everything else before it can reach log4js
+ * Appender types are passed to require() by log4js, so runtime config must never define appenders or layouts
+ * @param {Object} options - the "log.options" node of the runtime config
+ * @returns {Object} an options object holding only accepted levels
+ */
+function pickRuntimeLogLevels(options) {
+  const categories = options?.categories;
+  if (!categories || typeof categories !== 'object' || Array.isArray(categories)) {
+    return {};
+  }
+  const baseCategories = cachedLogConfig.categories || {};
+  const picked = {};
+  for (const [name, category] of Object.entries(categories)) {
+    // a category missing from the base config would reach log4js without appenders and break the whole configuration
+    if (!Object.prototype.hasOwnProperty.call(baseCategories, name) || !category || typeof category !== 'object') {
+      continue;
+    }
+    const level = category.level;
+    if (typeof level === 'string' && RUNTIME_LOG_LEVELS.has(level.toUpperCase())) {
+      picked[name] = {level};
+    }
+  }
+  return Object.keys(picked).length > 0 ? {categories: picked} : {};
+}
+
 function configureLogger(options) {
-  const mergedOptions = config.util.extendDeep({}, cachedLogConfig, options);
+  const mergedOptions = config.util.extendDeep({}, cachedLogConfig, pickRuntimeLogLevels(options));
   log4js.configure(withReporterAppenders(mergedOptions));
   curLogConfig = mergedOptions;
 }
@@ -126,7 +174,7 @@ function withLeanErrors(instance) {
 
 const logger = withLeanErrors(log4js.getLogger('nodeJS'));
 
-if (config.get('log.options.replaceConsole')) {
+if (baseLogOptions?.replaceConsole) {
   console.log = logger.info.bind(logger);
   console.info = logger.info.bind(logger);
   console.warn = logger.warn.bind(logger);

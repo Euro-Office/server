@@ -344,6 +344,11 @@
           "x-scope": ["admin", "tenant"]
         },
         "publicKey": {"type": "string"},
+        "pinFirstHost": {
+          "type": "boolean",
+          "description": "With wopi.requireIpFilterRule on and no services.CoAuthoring.ipfilter.rules entry other than '*', allow only the scheme, host and port of the first WOPI host that opens a document. The pin is kept in the editor stat store under the key <redis prefix>{stat:<tenant>}:wopiPinnedHost; a rule switches pinning off but keeps the pin, which only deleting that key (Redis) or a restart (memory store) resets.",
+          "x-scope": ["admin", "tenant"]
+        },
         "refreshLockInterval": {
           "type": "string",
           "pattern": "^(\\d+[smhd]|\\d+\\s*(second|minute|hour|day)s?)$",

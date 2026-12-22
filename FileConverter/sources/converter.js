@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -42,6 +57,7 @@ const utils = require('./../../Common/sources/utils');
 const constants = require('./../../Common/sources/constants');
 const baseConnector = require('../../DocService/sources/databaseConnectors/baseConnector');
 const wopiUtils = require('./../../DocService/sources/wopiUtils');
+const wopiEgress = require('./../../DocService/sources/wopiEgress');
 const taskResult = require('./../../DocService/sources/taskresult');
 const statsDClient = require('./../../Common/sources/statsdclient');
 const queueService = require('./../../Common/sources/taskqueueRabbitMQ');
@@ -51,6 +67,7 @@ const tenantManager = require('./../../Common/sources/tenantManager');
 const {detectCertType} = require('./signing/pdfSigningCore');
 const {signPdfFile: signPdfFileKms} = require('./signing/pdfAwsKmsSigner');
 const {signPdfFile: signPdfFileCsc} = require('./signing/pdfCscSigner');
+const {getChildEnv} = require('./childEnv');
 
 const cfgMaxDownloadBytes = config.get('FileConverter.converter.maxDownloadBytes');
 const cfgDownloadTimeout = config.get('FileConverter.converter.downloadTimeout');
@@ -500,7 +517,7 @@ function replaceEmptyFile(ctx, fileFrom, ext, _lcid) {
     }
   }
 }
-function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_headers) {
+function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_headers, opt_wopi) {
   const tenMaxDownloadBytes = ctx.getCfg('FileConverter.converter.maxDownloadBytes', cfgMaxDownloadBytes);
   const tenDownloadTimeout = ctx.getCfg('FileConverter.converter.downloadTimeout', cfgDownloadTimeout);
   const tenDownloadAttemptMaxCount = ctx.getCfg('FileConverter.converter.downloadAttemptMaxCount', cfgDownloadAttemptMaxCount);
@@ -510,16 +527,26 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
   let sha256 = null;
   let downloadAttemptCount = 0;
   const urlParsed = url.parse(uri);
-  const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
+  // a wopi destination is judged by the wopi egress boundary, everything else keeps the plain host filter
+  const filterStatus = opt_wopi ? 0 : yield* utils.checkHostFilter(ctx, urlParsed.hostname);
   if (0 == filterStatus) {
     while (constants.NO_ERROR !== res && downloadAttemptCount++ < tenDownloadAttemptMaxCount) {
       try {
         let authorization;
         if (utils.canIncludeOutboxAuthorization(ctx, uri) && withAuthorization) {
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-          authorization = utils.fillJwtForRequest(ctx, {url: uri}, secret, false);
+          authorization = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_DOWNLOAD, {url: uri}, secret, false);
         }
-        const getRes = yield utils.downloadUrlPromise(ctx, uri, tenDownloadTimeout, tenMaxDownloadBytes, authorization, isInJwtToken, opt_headers);
+        const downloadOptions = {
+          timeout: tenDownloadTimeout,
+          limit: tenMaxDownloadBytes,
+          authorization,
+          isInJwtToken,
+          headers: opt_headers
+        };
+        const getRes = yield opt_wopi
+          ? wopiEgress.download(ctx, uri, {...downloadOptions, ...opt_wopi})
+          : utils.downloadUrlPromise(ctx, uri, downloadOptions);
         data = getRes.body;
         sha256 = getRes.sha256;
         res = constants.NO_ERROR;
@@ -1181,7 +1208,7 @@ function* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, g
     const tenSpawnOptions = ctx.getCfg('FileConverter.converter.spawnOptions', cfgSpawnOptions);
     //copy to avoid modification of global cfgSpawnOptions
     const spawnOptions = Object.assign({}, tenSpawnOptions);
-    spawnOptions.env = Object.assign({}, process.env, spawnOptions.env);
+    spawnOptions.env = getChildEnv(process.env, spawnOptions.env);
     if (authorProps.lastModifiedBy && authorProps.modified) {
       spawnOptions.env['LAST_MODIFIED_BY'] = authorProps.lastModifiedBy;
       spawnOptions.env['MODIFIED'] = authorProps.modified;
@@ -1243,16 +1270,26 @@ function* ExecuteTask(ctx, task) {
       let withAuthorization = cmd.getWithAuthorization();
       let headers;
       let fileSize;
+      let wopiResource;
       const wopiParams = cmd.getWopiParams();
       if (wopiParams) {
         withAuthorization = false;
-        isInJwtToken = true;
+        // WOPI src is untrusted, keep the private-IP filter for the download and x2t
+        isInJwtToken = false;
         const fileInfo = wopiParams.commonInfo?.fileInfo;
         fileSize = fileInfo?.Size;
-        ({url, headers} = yield wopiUtils.getWopiFileUrl(ctx, fileInfo, wopiParams.userAuth));
+        let kind;
+        let access_token;
+        ({url, headers, kind, access_token} = yield wopiUtils.getWopiFileUrl(ctx, fileInfo, wopiParams.userAuth));
+        // the converter never reads the pin store, it judges against the pin DocService put in the task
+        wopiResource = {kind, access_token, pinnedOrigin: wopiParams.pinnedOrigin ?? null};
       }
-      if (undefined === fileSize || fileSize > 0) {
-        error = yield* downloadFile(ctx, url, dataConvert.fileFrom, withAuthorization, isInJwtToken, headers);
+      if (wopiParams && !wopiUtils.isHttpScheme(url)) {
+        // reject non-http(s) WOPI destinations before any egress
+        ctx.logger.warn('wopi download blocked, unsupported scheme url=%s', url);
+        error = constants.CONVERT_PARAMS;
+      } else if (undefined === fileSize || fileSize > 0) {
+        error = yield* downloadFile(ctx, url, dataConvert.fileFrom, withAuthorization, isInJwtToken, headers, wopiResource);
       }
       if (constants.NO_ERROR === error) {
         replaceEmptyFile(ctx, dataConvert.fileFrom, format, cmd.getLCID());
@@ -1347,38 +1384,56 @@ function* ExecuteTask(ctx, task) {
   ctx.logger.info('End Task');
   return resData;
 }
-function ackTask(ctx, res, task, ack) {
+// The task is acknowledged only after the broker confirmed its response.  If
+// the response cannot be sent, nack gives the task back to the broker, which
+// delivers it again, so the result is not lost (the task is converted again).
+// That delivery counts against maxRedeliveredCount like any other: past it,
+// DocService gets an error response instead of a second result.
+// Without nack (ActiveMQ), the task is acknowledged anyway, as before, after
+// waiting up to CHANNEL_WAIT for a closed response channel.
+function ackTask(ctx, res, task, ack, nack) {
   return co(function* () {
+    let isSent = true;
     try {
       if (!res) {
         res = createErrorResponse(ctx, task);
       }
       if (res) {
-        yield queue.addResponse(res);
-        ctx.logger.info('ackTask addResponse');
+        try {
+          yield queue.addResponse(res, true, true);
+          ctx.logger.info('ackTask addResponse');
+        } catch (err) {
+          isSent = false;
+          ctx.logger.error('ackTask addResponse', err);
+        }
       }
     } catch (err) {
       ctx.logger.error('ackTask', err);
     } finally {
-      ack();
-      ctx.logger.info('ackTask ack');
+      if (!isSent && nack) {
+        nack();
+        ctx.logger.warn('ackTask nack: the response was not sent, the task goes back to the queue');
+      } else {
+        ack();
+        ctx.logger.info('ackTask ack');
+      }
     }
   });
 }
-function receiveTaskSetTimeout(ctx, task, ack, outParams) {
+function receiveTaskSetTimeout(ctx, task, ack, nack, outParams) {
   //add DownloadTimeout to upload results
   const delay = task.getVisibilityTimeout() * 1000 + ms(cfgDownloadTimeout.wholeCycle);
   return setTimeout(() => {
     return co(function* () {
       outParams.isAck = true;
       ctx.logger.error('receiveTask timeout %d', delay);
-      yield ackTask(ctx, null, task, ack);
+      yield ackTask(ctx, null, task, ack, nack);
       yield queue.closeOrWait();
       process.exit(1);
     });
   }, delay);
 }
-function receiveTask(data, ack) {
+function receiveTask(data, ack, nack) {
   return co(function* () {
     let res = null;
     let task = null;
@@ -1390,7 +1445,7 @@ function receiveTask(data, ack) {
       if (task) {
         ctx.initFromTaskQueueData(task);
         yield ctx.initTenantCache();
-        timeoutId = receiveTaskSetTimeout(ctx, task, ack, outParams);
+        timeoutId = receiveTaskSetTimeout(ctx, task, ack, nack, outParams);
         res = yield* ExecuteTask(ctx, task);
       }
     } catch (err) {
@@ -1398,7 +1453,7 @@ function receiveTask(data, ack) {
     } finally {
       clearTimeout(timeoutId);
       if (!outParams.isAck) {
-        yield ackTask(ctx, res, task, ack);
+        yield ackTask(ctx, res, task, ack, nack);
       }
     }
   });
@@ -1435,3 +1490,5 @@ function run() {
 }
 exports.run = run;
 exports.ExecuteTask = ExecuteTask;
+//for tests
+exports.spawnProcess = spawnProcess;

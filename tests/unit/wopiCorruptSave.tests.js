@@ -165,7 +165,23 @@ describe('WOPI converter-error save callbacks', () => {
 
     expect(JSON.parse(reply)).toEqual({error: 0});
     expect(wopiClient.putFile).toHaveBeenCalledTimes(1);
-    expect(wopiClient.putFile).toHaveBeenCalledWith(ctx, wopiParams, null, expect.any(Readable), 7, 'editor-user', modified, autosave, exitSave);
+    expect(wopiClient.putFile).toHaveBeenCalledWith(
+      ctx,
+      wopiParams,
+      null,
+      expect.any(Function),
+      7,
+      'editor-user',
+      modified,
+      autosave,
+      exitSave,
+      undefined,
+      exitSave || undefined
+    );
+    const streamFactory = wopiClient.putFile.mock.calls[0][3];
+    const stream = await streamFactory();
+    expect(stream.readStream).toBeInstanceOf(Readable);
+    expect(storage.createReadStream).toHaveBeenCalledWith(ctx, outputPath);
     expect(storage.copyObject).not.toHaveBeenCalled();
     if (force) {
       expect(docsCoServer.setForceSave).toHaveBeenCalledWith(ctx, docId, cmd.getForceSave(), cmd, true, expect.any(String));
@@ -201,7 +217,19 @@ describe('WOPI converter-error save callbacks', () => {
 
     await commandSfcCallback(ctx, cmd, false);
 
-    expect(wopiClient.putFile).toHaveBeenCalledWith(ctx, wopiParams, null, expect.any(Readable), 7, 'editor-user', false, false, true);
+    expect(wopiClient.putFile).toHaveBeenCalledWith(
+      ctx,
+      wopiParams,
+      null,
+      expect.any(Function),
+      7,
+      'editor-user',
+      false,
+      false,
+      true,
+      undefined,
+      true
+    );
   });
 
   test.each([true, false])('preserves non-WOPI corrupted callbacks and their partial output URL (force-save: %s)', async force => {

@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -30,6 +45,8 @@ const moduleReloader = require('./../../Common/sources/moduleReloader');
 const config = moduleReloader.requireConfigWithRuntime();
 //process.env.NODE_ENV = config.get('services.CoAuthoring.server.mode');
 const logger = require('./../../Common/sources/logger');
+const {redisConnectionManager} = require('./editorDataRedis/redisConnectionManager');
+const notificationService = require('./../../Common/sources/notificationService');
 const co = require('co');
 const license = require('./../../Common/sources/license');
 const fs = require('fs');
@@ -53,12 +70,18 @@ const tenantManager = require('./../../Common/sources/tenantManager');
 const staticRouter = require('./routes/static');
 const infoRouter = require('./routes/info');
 const metaRouter = require('./routes/meta');
+const baseUrlHandler = require('./routes/baseurl');
+const {createCheckEnable} = require('./middleware/checkEnable');
 const ms = require('ms');
 const aiProxyHandler = require('./ai/aiProxyHandler');
 const runtimeConfigManager = require('./../../Common/sources/runtimeConfigManager');
+const {installShutdownHandlers, resolveShutdownTimeout, trackUpgradedSockets, waitForServerClose} = require('./serverShutdown');
+const {startHttpServer} = require('./serverStartup');
 
 const cfgWopiEnable = config.get('wopi.enable');
 const cfgWopiDummyEnable = config.get('wopi.dummy.enable');
+const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilderEnable');
+const cfgConvertServiceEnable = config.get('services.CoAuthoring.server.convertServiceEnable');
 const cfgHtmlTemplate = config.get('wopi.htmlTemplate');
 const cfgTokenEnableBrowser = config.get('services.CoAuthoring.token.enable.browser');
 const cfgTokenEnableRequestInbox = config.get('services.CoAuthoring.token.enable.request.inbox');
@@ -105,8 +128,12 @@ if (process.env.NODE_ENV.startsWith('development-')) {
 app.set('views', path.resolve(process.cwd(), cfgHtmlTemplate));
 app.set('view engine', 'ejs');
 const server = http.createServer(app);
+let isShuttingDown = false;
+const upgradedSockets = trackUpgradedSockets(server, () => isShuttingDown);
 
 let licenseInfo, licenseOriginal, updatePluginsTime, userPlugins;
+let licenseUpdateInterval;
+let pluginsWatcher;
 const updatePluginsCacheExpire = ms('5m');
 
 const updatePlugins = (eventType, filename) => {
@@ -136,9 +163,20 @@ if (!(cfgTokenEnableBrowser && cfgTokenEnableRequestInbox && cfgTokenEnableReque
   );
 }
 
+//only the inline value is inspected: a secret file is read lazily by the runtime and must not fail the boot
+const publicSecrets = ['inbox', 'outbox', 'session'].filter(
+  name => constants.PUBLIC_DEFAULT_SECRET === config.get(`services.CoAuthoring.secret.${name}`)?.string
+);
+if (publicSecrets.length > 0) {
+  operationContext.global.logger.warn(
+    'Replace the publicly known default signing secret in the following services.CoAuthoring.secret settings: %s.',
+    publicSecrets.join(', ')
+  );
+}
+
 updateLicense();
 fs.watchFile(cfgLicenseFile, updateLicense);
-setInterval(updateLicense, 86400000);
+licenseUpdateInterval = setInterval(updateLicense, 86400000);
 
 try {
   const staticContent = config.get('services.CoAuthoring.server.static_content');
@@ -147,7 +185,7 @@ try {
   if (staticContent[pluginsUri]) {
     pluginsPath = staticContent[pluginsUri].path;
   }
-  fs.watch(pluginsPath, updatePlugins);
+  pluginsWatcher = fs.watch(pluginsPath, updatePlugins);
 } catch (e) {
   operationContext.global.logger.warn(
     'Failed to subscribe to plugin folder updates. When changing the list of plugins, you must restart the server. https://nodejs.org/docs/latest/api/fs.html#fs_availability.',
@@ -158,18 +196,27 @@ try {
 // If you want to use 'development' and 'production',
 // then with app.settings.env (https://github.com/strongloop/express/issues/936)
 // If error handling is needed, now it's like this https://github.com/expressjs/errorhandler
-docsCoServer.install(server, app, () => {
-  operationContext.global.logger.info('Start callbackFunction');
-
-  server.listen(config.get('services.CoAuthoring.server.port'), () => {
-    operationContext.global.logger.warn(
-      'Express server listening on port %d in %s mode. Version: %s. Build: %s',
-      config.get('services.CoAuthoring.server.port'),
-      app.settings.env,
-      commonDefines.buildVersion,
-      commonDefines.buildNumber
-    );
+docsCoServer.install(server, app, startupError => {
+  const started = startHttpServer({
+    server,
+    startupError,
+    logger: operationContext.global.logger,
+    shutdown: shutdownRedis,
+    port: config.get('services.CoAuthoring.server.port'),
+    onListening: () => {
+      operationContext.global.logger.warn(
+        'Express server listening on port %d in %s mode. Version: %s. Build: %s',
+        config.get('services.CoAuthoring.server.port'),
+        app.settings.env,
+        commonDefines.buildVersion,
+        commonDefines.buildNumber
+      );
+    }
   });
+  if (!started) {
+    return;
+  }
+  operationContext.global.logger.info('Start callbackFunction');
 
   app.get('/index.html', (req, res) => {
     return co(function* () {
@@ -214,13 +261,26 @@ docsCoServer.install(server, app, () => {
   const urleEcodedParser = bodyParser.urlencoded({extended: false});
   const forms = multer();
 
+  const checkDocbuilderEnable = createCheckEnable('checkDocbuilderEnable', 403, ctx =>
+    ctx.getCfg('services.CoAuthoring.server.docbuilderEnable', cfgDocbuilderEnable)
+  );
+  const checkConvertServiceEnable = createCheckEnable('checkConvertServiceEnable', 403, ctx =>
+    ctx.getCfg('services.CoAuthoring.server.convertServiceEnable', cfgConvertServiceEnable)
+  );
+  const checkWopiEnable = createCheckEnable('checkWopiEnable', 404, ctx => ctx.getCfg('wopi.enable', cfgWopiEnable));
+  const checkWopiDummyEnable = createCheckEnable(
+    'checkWopiDummyEnable',
+    404,
+    ctx => ctx.getCfg('wopi.enable', cfgWopiEnable) && ctx.getCfg('wopi.dummy.enable', cfgWopiDummyEnable)
+  );
+
   app.get('/coauthoring/CommandService.ashx', utils.checkClientIp, rawFileParser, docsCoServer.commandFromServer);
   app.post('/coauthoring/CommandService.ashx', utils.checkClientIp, rawFileParser, docsCoServer.commandFromServer);
   app.post('/command', utils.checkClientIp, rawFileParser, docsCoServer.commandFromServer);
 
-  app.get('/ConvertService.ashx', utils.checkClientIp, rawFileParser, converterService.convertXml);
-  app.post('/ConvertService.ashx', utils.checkClientIp, rawFileParser, converterService.convertXml);
-  app.post('/converter', utils.checkClientIp, rawFileParser, converterService.convertJson);
+  app.get('/ConvertService.ashx', checkConvertServiceEnable, utils.checkClientIp, rawFileParser, converterService.convertXml);
+  app.post('/ConvertService.ashx', checkConvertServiceEnable, utils.checkClientIp, rawFileParser, converterService.convertXml);
+  app.post('/converter', checkConvertServiceEnable, utils.checkClientIp, rawFileParser, converterService.convertJson);
 
   app.param('docid', (req, res, next, val) => {
     if (constants.DOC_ID_REGEX.test(val)) {
@@ -241,28 +301,17 @@ docsCoServer.install(server, app, () => {
   app.post('/downloadas/:docid', rawFileParser, canvasService.downloadAs);
   app.post('/savefile/:docid', rawFileParser, canvasService.saveFile);
   app.get('/printfile/:docid/:filename', canvasService.printFile);
-  app.get('/downloadfile/:docid', canvasService.downloadFile);
   app.post('/downloadfile/:docid', rawFileParser, canvasService.downloadFile);
   app.get('/healthcheck', utils.checkClientIp, docsCoServer.healthCheck);
 
-  app.get('/baseurl', (req, res) => {
-    const ctx = new operationContext.Context();
-    try {
-      ctx.initFromRequest(req);
-      //todo
-      // yield ctx.initTenantCache();
-      res.send(utils.getBaseUrlByRequest(ctx, req));
-    } catch (err) {
-      ctx.logger.error('baseurl error:', err);
-    }
-  });
+  app.get('/baseurl', baseUrlHandler);
 
   app.get('/robots.txt', (req, res) => {
     res.setHeader('Content-Type', 'plain/text');
     res.send('User-agent: *\nDisallow: /');
   });
 
-  app.post('/docbuilder', utils.checkClientIp, rawFileParser, (req, res) => {
+  app.post('/docbuilder', checkDocbuilderEnable, utils.checkClientIp, rawFileParser, (req, res) => {
     converterService.builder(req, res);
   });
   // Shared Info router (provides /info.json)
@@ -275,45 +324,6 @@ docsCoServer.install(server, app, () => {
 
   app.get('/internal/connections/edit', docsCoServer.getEditorConnectionsCount);
 
-  function checkWopiEnable(req, res, next) {
-    //todo may be move code into wopiClient or wopiClient.discovery...
-    const ctx = new operationContext.Context();
-    ctx.initFromRequest(req);
-    ctx
-      .initTenantCache()
-      .then(() => {
-        const tenWopiEnable = ctx.getCfg('wopi.enable', cfgWopiEnable);
-        if (tenWopiEnable) {
-          next();
-        } else {
-          res.sendStatus(404);
-        }
-      })
-      .catch(err => {
-        ctx.logger.error('checkWopiEnable error:', err);
-        res.sendStatus(404);
-      });
-  }
-  function checkWopiDummyEnable(req, res, next) {
-    //todo may be move code into wopiClient or wopiClient.discovery...
-    const ctx = new operationContext.Context();
-    ctx.initFromRequest(req);
-    ctx
-      .initTenantCache()
-      .then(() => {
-        const tenWopiEnable = ctx.getCfg('wopi.enable', cfgWopiEnable);
-        const tenWopiDummyEnable = ctx.getCfg('wopi.dummy.enable', cfgWopiDummyEnable);
-        if (tenWopiEnable && tenWopiDummyEnable) {
-          next();
-        } else {
-          res.sendStatus(404);
-        }
-      })
-      .catch(err => {
-        ctx.logger.error('checkWopiDummyEnable error:', err);
-        res.sendStatus(404);
-      });
-  }
   //todo dest
   const fileForms = multer({limits: {fieldSize: cfgDownloadMaxBytes}});
   app.get('/hosting/discovery', checkWopiEnable, utils.checkClientIp, wopiClient.discovery);
@@ -344,12 +354,9 @@ docsCoServer.install(server, app, () => {
 
   app.use('/ai-proxy', rawFileParser, aiProxyHandler.proxyRequest);
 
-  app.post('/dummyCallback', utils.checkClientIp, apicache.middleware('5 minutes'), rawFileParser, (req, res) => {
-    const ctx = new operationContext.Context();
-    ctx.initFromRequest(req);
-    //yield ctx.initTenantCache();//no need
-    ctx.logger.debug(`dummyCallback req.body:%s`, req.body);
-    utils.fillResponseSimple(res, JSON.stringify({error: 0}, 'application/json'));
+  app.post('/dummyCallback', utils.checkClientIp, rawFileParser, (req, res) => {
+    operationContext.global.logger.debug('dummyCallback body length:%d', req.body.length);
+    utils.fillResponseSimple(res, JSON.stringify({error: 0}), 'application/json');
   });
 
   const sendUserPlugins = (res, data) => {
@@ -468,8 +475,14 @@ docsCoServer.install(server, app, () => {
 });
 
 server.on('clientError', (err, socket) => {
-  // Silently ignore client-side connection errors
-  if (err.code === 'ECONNRESET' || err.code === 'EPIPE' || err.code === 'ETIMEDOUT' || err.code === 'ECONNABORTED') {
+  // Silently ignore client-side close and parser-after-close errors
+  if (
+    err.code === 'ECONNRESET' ||
+    err.code === 'EPIPE' ||
+    err.code === 'ETIMEDOUT' ||
+    err.code === 'ECONNABORTED' ||
+    err.code === 'HPE_CLOSED_CONNECTION'
+  ) {
     socket.destroy();
     return;
   }
@@ -480,12 +493,92 @@ server.on('clientError', (err, socket) => {
   socket.destroy();
 });
 
-process.on('uncaughtException', err => {
-  operationContext.global.logger.error('uncaughtException:', err);
-  runtimeConfigManager.closeRuntimeConfigWatcher();
-  logger.shutdown(() => {
-    process.exit(1);
+let processShutdownPromise;
+let shutdownExitCode = 0;
+const shutdownTimeout = resolveShutdownTimeout(process.env.DOCSERVICE_SHUTDOWN_TIMEOUT);
+
+async function closeRedisStores() {
+  const stores = [docsCoServer.editorData, docsCoServer.editorStat, docsCoServer.editorStatProxy];
+  const results = await Promise.allSettled([
+    ...stores.filter(store => store?.close).map(store => store.close()),
+    infoRouter.close?.(),
+    notificationService.close?.()
+  ]);
+  const failure = results.find(result => result.status === 'rejected');
+  if (failure) {
+    throw failure.reason;
+  }
+}
+
+function closeLocalResources() {
+  const closeResource = (name, close) => {
+    try {
+      close();
+    } catch (error) {
+      operationContext.global.logger.error('Local resource cleanup error (%s):%s', name, error.stack || error.message || error);
+    }
+  };
+
+  const licenseTimer = licenseUpdateInterval;
+  licenseUpdateInterval = undefined;
+  if (licenseTimer) {
+    closeResource('license update timer', () => clearInterval(licenseTimer));
+  }
+
+  closeResource('license file watcher', () => fs.unwatchFile(cfgLicenseFile, updateLicense));
+  closeResource('runtime config watcher', () => runtimeConfigManager.closeRuntimeConfigWatcher());
+
+  const watcher = pluginsWatcher;
+  pluginsWatcher = undefined;
+  if (watcher) {
+    closeResource('plugins watcher', () => watcher.close());
+  }
+}
+
+function waitForHttpServerClose() {
+  return waitForServerClose(server, upgradedSockets, {
+    timeout: shutdownTimeout,
+    logger: operationContext.global.logger,
+    closeSocketIo: docsCoServer.close
   });
+}
+
+async function shutdownRedis(signal, exitCode = 0) {
+  shutdownExitCode = Math.max(shutdownExitCode, exitCode);
+  if (processShutdownPromise) {
+    return processShutdownPromise;
+  }
+  processShutdownPromise = (async () => {
+    isShuttingDown = true;
+    docsCoServer.cancelStartup?.();
+    closeLocalResources();
+    try {
+      // Stop accepting new work and close upgraded editor sockets before
+      // releasing the stores. Existing Redis operations are drained by
+      // RedisConnection.close().
+      await waitForHttpServerClose();
+    } catch (error) {
+      operationContext.global.logger.error('HTTP shutdown error (%s):%s', signal, error.stack || error.message || error);
+    }
+    try {
+      await closeRedisStores();
+    } catch (error) {
+      operationContext.global.logger.error('Redis shutdown error (%s):%s', signal, error.stack);
+    }
+    try {
+      await redisConnectionManager.closeAll({terminal: true});
+    } catch (error) {
+      operationContext.global.logger.error('Redis manager shutdown error (%s):%s', signal, error.stack);
+    }
+    await new Promise(resolve => logger.shutdown(resolve));
+    return shutdownExitCode;
+  })();
+  return processShutdownPromise;
+}
+
+installShutdownHandlers({
+  logger: operationContext.global.logger,
+  shutdown: shutdownRedis
 });
 
 //Initialize watch here to avoid circular import with operationContext

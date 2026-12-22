@@ -12,15 +12,27 @@
  * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
  * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
  *
+ * You can contact Ascensio System SIA at 20A-6 Ernesta Birznieka-Upish
+ * street, Riga, Latvia, EU, LV-1050.
+ *
  * The  interactive user interfaces in modified source and object code versions
  * of the Program must display Appropriate Legal Notices, as required under
  * Section 5 of the GNU AGPL version 3.
+ *
+ * Pursuant to Section 7(b) of the License you must retain the original Product
+ * logo when distributing the program. Pursuant to Section 7(e) we decline to
+ * grant you any rights under trademark law for use of our trademarks.
  *
  * All the Product's GUI elements, including illustrations and icon sets, as
  * well as technical writing content are licensed under the terms of the
  * Creative Commons Attribution-ShareAlike 4.0 International. See the License
  * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
  *
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -41,7 +53,11 @@ const connectionConfiguration = {
   charset: configSql.get('charset'),
   connectionLimit: configSql.get('connectionlimit'),
   timezone: 'Z',
-  flags: '-FOUND_ROWS'
+  // affectedRows of an UPDATE must count matched rows, not changed rows, as on the
+  // other databases: callers read it as "the row exists / still matches". Without
+  // FOUND_ROWS, a write of unchanged values (e.g. a redelivered converter response
+  // in the same second) reports 0 and is taken for a missing or lost row.
+  flags: 'FOUND_ROWS'
 };
 
 const additionalOptions = config.util.cloneDeep(configSql.get('mysqlExtraOptions'));
@@ -190,9 +206,11 @@ async function upsert(ctx, task) {
     `ON DUPLICATE KEY UPDATE ${updateStatement}`;
 
   const result = await executeQuery(ctx, sqlCommand, values, true);
+  // ON DUPLICATE KEY UPDATE reports 1 for an insert and 2 for an update. With FOUND_ROWS
+  // an update that changes nothing also reports 1; that cannot happen here because the
+  // update always increments user_index.
+  // https://dev.mysql.com/doc/refman/8.4/en/insert-on-duplicate.html
   const insertId = result.affectedRows === 1 ? task.userIndex : result.insertId;
-  //if CLIENT_FOUND_ROWS don't specify 1 row is inserted , 2 row is updated, and 0 row is set to its current values
-  //http://dev.mysql.com/doc/refman/5.7/en/insert-on-duplicate.html
   const isInsert = result.affectedRows === 1;
 
   return {isInsert, insertId};

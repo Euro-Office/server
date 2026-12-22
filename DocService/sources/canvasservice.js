@@ -1,26 +1,41 @@
 /*
- * (c) Copyright Ascensio System SIA 2010-2024
+ * Copyright (C) Ascensio System SIA, 2009-2026
  *
  * This program is a free software product. You can redistribute it and/or
  * modify it under the terms of the GNU Affero General Public License (AGPL)
- * version 3 as published by the Free Software Foundation. In accordance with
- * Section 7(a) of the GNU AGPL its Section 15 shall be amended to the effect
- * that Ascensio System SIA expressly excludes the warranty of non-infringement
- * of any third-party rights.
+ * version 3 as published by the Free Software Foundation, together with the
+ * additional terms provided in the LICENSE file.
  *
  * This program is distributed WITHOUT ANY WARRANTY; without even the implied
- * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR  PURPOSE. For
- * details, see the GNU AGPL at: http://www.gnu.org/licenses/agpl-3.0.html
+ * warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. For
+ * details, see the GNU AGPL at: https://www.gnu.org/licenses/agpl-3.0.html
  *
- * The  interactive user interfaces in modified source and object code versions
- * of the Program must display Appropriate Legal Notices, as required under
+ * You can contact Ascensio System SIA by email at info@onlyoffice.com
+ * or by postal mail at 20A-6 Ernesta Birznieka-Upisha Street, Riga,
+ * LV-1050, Latvia, European Union.
+ *
+ * The interactive user interfaces in modified versions of the Program
+ * are required to display Appropriate Legal Notices in accordance with
  * Section 5 of the GNU AGPL version 3.
  *
- * All the Product's GUI elements, including illustrations and icon sets, as
- * well as technical writing content are licensed under the terms of the
- * Creative Commons Attribution-ShareAlike 4.0 International. See the License
- * terms at http://creativecommons.org/licenses/by-sa/4.0/legalcode
+ * No trademark rights are granted under this License.
  *
+ * All non-code elements of the Product, including illustrations,
+ * icon sets, and technical writing content, are licensed under the
+ * Creative Commons Attribution-ShareAlike 4.0 International License:
+ * https://creativecommons.org/licenses/by-sa/4.0/legalcode
+ *
+ * This license applies only to such non-code elements and does not
+ * modify or replace the licensing terms applicable to the Program's
+ * source code, which remains licensed under the GNU Affero General
+ * Public License v3.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
  */
 
 'use strict';
@@ -40,6 +55,7 @@ const newFileTemplateUtils = require('./newFileTemplateUtils');
 const wopiUtils = require('./wopiUtils');
 const wopiClient = require('./wopiClient');
 const forgottenFiles = require('./forgottenFiles');
+const wopiEgress = require('./wopiEgress');
 const utils = require('./../../Common/sources/utils');
 const {consumeSavedState} = require('./savedState');
 const constants = require('./../../Common/sources/constants');
@@ -74,6 +90,10 @@ const cfgNewFileTemplate = config.get('services.CoAuthoring.server.newFileTempla
 const SAVE_TYPE_PART_START = 0;
 const SAVE_TYPE_COMPLETE = 2;
 const SAVE_TYPE_COMPLETE_ALL = 3;
+const SAVE_KEY_NONCE_BYTES = 16;
+const SAVE_KEY_MAC_LENGTH = 32;
+//save key handed out by addSaveKeyTaskCmd: '_' + random nonce + MAC over document, user and nonce (hex)
+const SAVE_KEY_REGEX = /^_([0-9a-f]{32})([0-9a-f]{32})$/;
 
 const clientStatsD = statsDClient.getClient();
 const redisKeyShutdown = cfgRedisPrefix + constants.REDIS_KEY_SHUTDOWN;
@@ -360,6 +380,46 @@ function* addRandomKeyTaskCmd(ctx, cmd) {
   //set saveKey as postfix to fix vulnerability with path traversal to docId or other files
   cmd.setSaveKey(task.key.substring(docId.length));
 }
+/**
+ * MAC that ties a save key nonce to the document and the user it was issued for.
+ * @param {operationContext.Context} ctx
+ * @param {string} docId
+ * @param {string} nonce
+ * @returns {Promise<string>}
+ */
+async function getSaveKeyMac(ctx, docId, nonce) {
+  const secret = await tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Session);
+  if (!secret) {
+    throw new Error('getSaveKeyMac: no session secret');
+  }
+  const data = JSON.stringify(['savekey', docId, ctx.userId ?? null, nonce]);
+  return crypto.createHmac('sha256', secret).update(data).digest('hex').substring(0, SAVE_KEY_MAC_LENGTH);
+}
+/**
+ * Issue the key a save in parts continues under. The client sends it back with every later part.
+ */
+function* addSaveKeyTaskCmd(ctx, cmd) {
+  const docId = cmd.getDocId();
+  const nonce = crypto.randomBytes(SAVE_KEY_NONCE_BYTES).toString('hex');
+  const saveKey = '_' + nonce + (yield getSaveKeyMac(ctx, docId, nonce));
+  //the key is already random, so no further bytes are appended (size 0); the task row reserves it
+  yield* taskResult.addRandomKeyTask(ctx, docId, docId + saveKey, 0);
+  cmd.setSaveKey(saveKey);
+}
+/**
+ * Accept only a save key that addSaveKeyTaskCmd issued for this document and user.
+ */
+function* checkSaveKey(ctx, cmd) {
+  const saveKey = cmd.getSaveKey();
+  const match = 'string' === typeof saveKey ? SAVE_KEY_REGEX.exec(saveKey) : null;
+  if (match) {
+    const mac = yield getSaveKeyMac(ctx, cmd.getDocId(), match[1]);
+    if (crypto.timingSafeEqual(Buffer.from(match[2]), Buffer.from(mac))) {
+      return;
+    }
+  }
+  throw new Error(`saveParts: unexpected savekey: ${saveKey}`);
+}
 function addPasswordToCmd(ctx, cmd, docPasswordStr, originFormat) {
   const docPassword = sqlBase.DocumentPassword.prototype.getDocPassword(ctx, docPasswordStr);
   if (docPassword.current) {
@@ -375,6 +435,16 @@ function addPasswordToCmd(ctx, cmd, docPasswordStr, originFormat) {
 }
 function addOriginFormat(ctx, cmd, row) {
   cmd.setOriginFormat(row && row.change_id);
+}
+function setDelimiterByOutputFormat(cmd) {
+  // todo: delimiter should be persisted in db on open and read from row here,
+  // instead of being inferred from output format (loses user-specified delimiter for csv)
+  const outputFormat = cmd.getOutputFormat();
+  if (outputFormat === constants.AVS_OFFICESTUDIO_FILE_SPREADSHEET_TSV) {
+    cmd.setDelimiter(commonDefines.c_oAscCsvDelimiter.Tab);
+  } else if (outputFormat === constants.AVS_OFFICESTUDIO_FILE_SPREADSHEET_SCSV) {
+    cmd.setDelimiter(commonDefines.c_oAscCsvDelimiter.Semicolon);
+  }
 }
 
 function changeFormatByOrigin(ctx, row, format) {
@@ -403,8 +473,18 @@ function* saveParts(ctx, cmd, filename) {
     const saveIndex = parseInt(cmd.getSaveIndex()) || 1; //prevent path traversal
     filename = pathModule.basename(filename, ext) + saveIndex + ext;
   }
-  if ((SAVE_TYPE_PART_START === saveType || SAVE_TYPE_COMPLETE_ALL === saveType) && !cmd.getSaveKey()) {
-    yield* addRandomKeyTaskCmd(ctx, cmd);
+  //the name contains the client's format; storage treats '\\' like '/', so neither may appear
+  if (/[/\\]/.test(filename)) {
+    throw new Error(`saveParts: unexpected file name: ${filename}`);
+  }
+  //the save key names the folder the parts and the result go to: only a first part gets a new one,
+  //every other request must send back the key issued for this document and user
+  if (cmd.getSaveKey()) {
+    yield* checkSaveKey(ctx, cmd);
+  } else if (SAVE_TYPE_PART_START === saveType || SAVE_TYPE_COMPLETE_ALL === saveType) {
+    yield* addSaveKeyTaskCmd(ctx, cmd);
+  } else {
+    throw new Error(`saveParts: savetype ${saveType} without savekey`);
   }
   if (cmd.getUrl()) {
     result = true;
@@ -736,9 +816,10 @@ function* takeOverAbandonedSave(ctx, docId, row, resumeTask, reloadTask) {
   const ownedHoldMask = {...holdTask, additional: holdMask.additional};
   if (!held && commonDefines.FINAL_SAVE_TAKEOVER_STATUS_INFO === row.status_info) {
     // Taking an interrupted hold over writes the values the row already has
-    // (the open's upsert set last_open_date in the same second), which MySQL
-    // and MariaDB report as 0 rows: they count changed rows, not matched ones.
-    // Tell an unchanged hold from a row that changed meanwhile.
+    // (the open's upsert set last_open_date in the same second). MySQL and
+    // MariaDB count only changed rows unless FOUND_ROWS is on (the connector
+    // turns it on). Keep this re-check as a safety net in case it is off:
+    // tell an unchanged hold from a row that changed meanwhile.
     const selectRes = yield taskResult.select(ctx, docId);
     held = selectRes.length > 0 && taskResultMatchesMask(selectRes[0], ownedHoldMask);
   }
@@ -1056,6 +1137,7 @@ const commandSfctByCmd = co.wrap(function* (ctx, cmd, opt_priority, opt_expirati
   yield* addRandomKeyTaskCmd(ctx, cmd);
   addPasswordToCmd(ctx, cmd, row.password, row.change_id);
   addOriginFormat(ctx, cmd, row);
+  setDelimiterByOutputFormat(cmd);
   const userAuthStr = sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback);
   cmd.setWopiParams(wopiClient.parseWopiCallback(ctx, userAuthStr, row.callback));
   cmd.setOutputFormat(changeFormatByOrigin(ctx, row, cmd.getOutputFormat()));
@@ -1100,7 +1182,7 @@ function* commandImgurls(ctx, conn, cmd, outputData) {
   const token = cmd.getTokenDownload();
   if (tenTokenEnableBrowser && token) {
     // allow requests without token
-    const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.Browser);
+    const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, constants.JWT_PURPOSE_BROWSER_IMGURLS);
     if (checkJwtRes.decoded) {
       //todo multiple url case
       if (checkJwtRes.decoded.images) {
@@ -1113,7 +1195,7 @@ function* commandImgurls(ctx, conn, cmd, outputData) {
       for (let i = 0; i < urls.length; ++i) {
         if (utils.canIncludeOutboxAuthorization(ctx, urls[i])) {
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-          authorizations[i] = [utils.fillJwtForRequest(ctx, {url: urls[i]}, secret, false)];
+          authorizations[i] = [utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_DOWNLOAD, {url: urls[i]}, secret, false)];
         }
       }
       isInJwtToken = true;
@@ -1161,7 +1243,12 @@ function* commandImgurls(ctx, conn, cmd, outputData) {
             }
           }
           //todo stream
-          const getRes = yield utils.downloadUrlPromise(ctx, urlSource, tenImageDownloadTimeout, tenImageSize, authorizations[i], isInJwtToken);
+          const getRes = yield utils.downloadUrlPromise(ctx, urlSource, {
+            timeout: tenImageDownloadTimeout,
+            limit: tenImageSize,
+            authorization: authorizations[i],
+            isInJwtToken
+          });
           data = getRes.body;
           urlParsed = urlModule.parse(urlSource);
         } catch (e) {
@@ -1770,7 +1857,11 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
     const forceSaveType = forceSave ? forceSave.getType() : commonDefines.c_oAscForceSaveTypes.Command;
     const forceSaveUserId = forceSave ? forceSave.getAuthorUserId() : undefined;
     const forceSaveUserIndex = forceSave ? forceSave.getAuthorUserIndex() : undefined;
-    const callbackUserIndex = forceSaveUserIndex || 0 === forceSaveUserIndex ? forceSaveUserIndex : userLastChangeIndex;
+    const hasForceSaveAuthor = forceSaveUserIndex || 0 === forceSaveUserIndex;
+    const callbackUserIndex = hasForceSaveAuthor ? forceSaveUserIndex : userLastChangeIndex;
+    const exactCallback =
+      hasForceSaveAuthor &&
+      (commonDefines.c_oAscForceSaveTypes.Button === forceSaveType || commonDefines.c_oAscForceSaveTypes.Form === forceSaveType);
     savedClaimId = getSavedClaimId(cmd);
     // One acceptance flag for the whole attempt, kept in step with the command
     // that a retry carries.
@@ -1825,7 +1916,8 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
     }
     if (row) {
       if (row.callback) {
-        uri = sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, callbackUserIndex);
+        //a user-initiated forcesave goes only to its author's callback; timers keep their existing fallback
+        uri = sqlBase.UserCallback.prototype.getCallbackByUserIndex(ctx, row.callback, callbackUserIndex, exactCallback);
         wopiParams = wopiClient.parseWopiCallback(ctx, uri, row.callback);
       }
       if (row.baseurl) {
@@ -2037,6 +2129,16 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
           outputSfc.setUrl(url);
           outputSfc.setExtName(pathModule.extname(savePathDoc));
         } catch (e) {
+          if (tracked) {
+            // Reading the conversion result from storage failed, and the
+            // callback was not sent yet.  Retry like any infrastructure failure
+            // (receiveTask, which logs the error) instead of sending Corrupted
+            // without a URL: an integrator that accepts that callback would
+            // have the changes deleted without ever getting the file
+            // (server#74).  If the retries run out, the save is abandoned with
+            // its changes kept.
+            throw e;
+          }
           ctx.logger.error('Error commandSfcCallback:', e);
         }
         if (outputSfc.getUrl() && outputSfc.getUsers().length > 0) {
@@ -2144,7 +2246,10 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
                     ctx.logger.error('Skipping WOPI write for failed output: statusInfo=%d', statusInfo);
                     replyStr = JSON.stringify({error: 1, descr: 'wopi: conversion failed'});
                   } else if (outputSfc.getUrl()) {
-                    replyStr = yield processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, !notModified, false, true);
+                    // A failed PutFile is thrown into the catch below, so 429, 5xx and
+                    // timeouts are retried like a normal callback; 401, 409 and other
+                    // refusals still go to the forgotten file.
+                    replyStr = yield processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, !notModified, false, true, true);
                   } else {
                     replyStr = JSON.stringify({error: 1, descr: 'wopi: no file'});
                   }
@@ -2152,7 +2257,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
                   replyStr = yield docsCoServer.sendServerRequest(ctx, uri, outputSfc, checkAndFixAuthorizationLength);
                 }
               } catch (err) {
-                ctx.logger.error('sendServerRequest error: url = %s;data = %j', uri, outputSfc, err);
+                // For WOPI, uri is the stored userAuth JSON with the access token: log only wopiSrc.
+                const logUri = wopiParams ? wopiParams.userAuth?.wopiSrc : uri;
+                ctx.logger.error('sendServerRequest error: url = %s;data = %j', logUri, outputSfc, err);
                 const retryHttpStatus = new MultiRange(tenCallbackBackoffOptions.httpStatus);
                 if (!isEncrypted && !docsCoServer.getIsShutdown() && (!err.statusCode || retryHttpStatus.has(err.statusCode.toString()))) {
                   // Count only HTTP attempts here: infrastructure retries must
@@ -2322,8 +2429,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
         // A restore of the values the row already has (it is SaveVersion and
         // no marker is added: a retry without a callback, editors present, no
         // `additional` column) changes nothing if an open refreshed
-        // last_open_date in the same second, and MySQL and MariaDB report that
-        // as 0 rows: they count changed rows, not matched ones.
+        // last_open_date in the same second. MySQL and MariaDB count only
+        // changed rows unless FOUND_ROWS is on (the connector turns it on).
+        // Keep this re-check as a safety net in case it is off.
         const unchanged =
           currentRes.length > 0 &&
           !updateIfTask.additional &&
@@ -2498,20 +2606,26 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
   ctx.logger.debug('End commandSfcCallback');
   return replyStr;
 });
-function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, isModifiedByUser, isAutosave, isExitSave) {
+/**
+ * @param {boolean} [optRethrow] - Throw a failed PutFile so the caller can retry it, instead of
+ *   answering {"error": 1}
+ */
+function* processWopiPutFile(ctx, docId, wopiParams, savePathDoc, userLastChangeId, isModifiedByUser, isAutosave, isExitSave, optRethrow) {
   let res = '{"error": 1}';
   const metadata = yield storage.headObject(ctx, savePathDoc);
-  const streamObj = yield storage.createReadStream(ctx, savePathDoc);
+  const streamFactory = () => storage.createReadStream(ctx, savePathDoc);
   const postRes = yield wopiClient.putFile(
     ctx,
     wopiParams,
     null,
-    streamObj.readStream,
+    streamFactory,
     metadata.ContentLength,
     userLastChangeId,
     isModifiedByUser,
     isAutosave,
-    isExitSave
+    isExitSave,
+    undefined,
+    optRethrow
   );
   if (postRes) {
     res = '{"error": 0}';
@@ -2672,7 +2786,7 @@ exports.downloadAs = function (req, res) {
       if (tenTokenEnableBrowser || cmd.getTokenDownload() || cmd.getTokenSession()) {
         let isValidJwt = false;
         if (cmd.getTokenDownload()) {
-          const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenDownload(), commonDefines.c_oAscSecretType.Browser);
+          const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenDownload(), constants.JWT_PURPOSE_BROWSER_DOWNLOADAS);
           if (checkJwtRes.decoded) {
             isValidJwt = true;
             cmd.setFormat(checkJwtRes.decoded.fileType);
@@ -2682,7 +2796,7 @@ exports.downloadAs = function (req, res) {
             ctx.logger.warn('Error downloadAs jwt: %s', checkJwtRes.description);
           }
         } else {
-          const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenSession(), commonDefines.c_oAscSecretType.Session);
+          const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenSession(), constants.JWT_PURPOSE_EDITOR_SESSION);
           if (checkJwtRes.decoded) {
             const decoded = checkJwtRes.decoded;
             const doc = checkJwtRes.decoded.document;
@@ -2760,11 +2874,11 @@ exports.saveFile = function (req, res) {
       ctx.logger.debug('Start saveFile');
 
       let isValidJwt = false;
-      const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenSession(), commonDefines.c_oAscSecretType.Session);
+      const checkJwtRes = yield docsCoServer.checkJwt(ctx, cmd.getTokenSession(), constants.JWT_PURPOSE_EDITOR_SESSION);
       if (checkJwtRes.decoded) {
         const doc = checkJwtRes.decoded.document;
         const edit = checkJwtRes.decoded.editorConfig;
-        if (doc.ds_encrypted && !edit.ds_view && !edit.ds_isCloseCoAuthoring) {
+        if (doc.ds_encrypted && 'view' !== edit.mode && !edit.ds_view && !edit.ds_isCloseCoAuthoring) {
           isValidJwt = true;
           docId = doc.key;
           cmd.setDocId(doc.key);
@@ -2805,13 +2919,14 @@ function getPrintFileUrl(ctx, docId, baseUrl, filename) {
     const tenTokenSessionExpires = ms(ctx.getCfg('services.CoAuthoring.token.session.expires', cfgTokenSessionExpires));
 
     baseUrl = utils.checkBaseUrl(ctx, baseUrl);
-    const payload = {document: {key: docId}};
+    const payload = {document: {key: docId}, ds_tokenType: 'printfile'};
+    // signed with a key derived for printfile, so this token cannot be replayed on any other session sink
     const token = yield docsCoServer.signToken(
       ctx,
+      constants.JWT_PURPOSE_PRINT_FILE,
       payload,
       tenTokenSessionAlgorithm,
-      tenTokenSessionExpires / 1000,
-      commonDefines.c_oAscSecretType.Session
+      tenTokenSessionExpires / 1000
     );
     //while save printed file Chrome's extension seems to rely on the resource name set in the URI https://stackoverflow.com/a/53593453
     //replace '/' with %2f before encodeURIComponent becase nginx determine %2f as '/' and get wrong system path
@@ -2848,10 +2963,11 @@ exports.printFile = function (req, res) {
       ctx.setDocId(docId);
       ctx.logger.info('Start printFile');
 
-      const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, commonDefines.c_oAscSecretType.Session);
+      // content checks stay next to the key check: the derived key proves who signed it, docId and ds_tokenType prove what it authorizes
+      const checkJwtRes = yield docsCoServer.checkJwt(ctx, token, constants.JWT_PURPOSE_PRINT_FILE);
       if (checkJwtRes.decoded) {
-        const docIdBase = checkJwtRes.decoded.document.key;
-        if (!docId.startsWith(docIdBase)) {
+        const docIdBase = checkJwtRes.decoded.document?.key;
+        if (docId !== docIdBase || checkJwtRes.decoded.ds_tokenType !== 'printfile') {
           ctx.logger.warn('Error printFile jwt: description = %s', 'access deny');
           res.sendStatus(403);
           return;
@@ -2919,41 +3035,45 @@ exports.downloadFile = function (req, res) {
 
       let authorization;
       let isInJwtToken = false;
+      // marks the download as a wopi source, whose destination and redirect hops the wopi egress boundary judges
+      let isWopiSource = false;
+      let wopiKind;
+      let wopiAccessToken;
       let errorDescription;
       let headers, fromTemplate, requestedTemplateExt;
-      const authRes = yield docsCoServer.getRequestParams(ctx, req);
+      // download accepts WOPI/changesUrl/document shapes, so it is a choke point only (not marker-guarded); see checkJwtPurpose
+      const authRes = yield docsCoServer.getRequestParams(ctx, req, constants.JWT_PURPOSE_DOWNLOAD);
       if (authRes.code === constants.NO_ERROR) {
         const decoded = authRes.params;
-        if (decoded.changesUrl) {
-          url = decoded.changesUrl;
-          isInJwtToken = true;
-        } else if (decoded.document && -1 !== tenDownloadFileAllowExt.indexOf(decoded.document.fileType)) {
-          url = decoded.document.url;
-          isInJwtToken = true;
-        } else if (decoded.url && -1 !== tenDownloadFileAllowExt.indexOf(decoded.fileType)) {
-          url = decoded.url;
-          isInJwtToken = true;
+        // isInJwtToken lets the download skip the private-address filter, so it must mean "this url was signed", not "some token verified"
+        const signed = authRes.signedParams;
+        if (wopiClient.isWopiJwtToken(decoded) && !wopiClient.isWopiJwtToken(signed)) {
+          // the WOPI editor always signs fileInfo, so an unsigned one is not taken
+          errorDescription = 'access deny';
         } else if (wopiClient.isWopiJwtToken(decoded)) {
           if (decoded.fileInfo.Size === 0) {
             //editnew case
             requestedTemplateExt = pathModule.extname(decoded.fileInfo.BaseFileName).substring(1);
             fromTemplate = newFileTemplateUtils.getNewFileTemplateExt(requestedTemplateExt);
           } else {
-            ({url, headers} = yield wopiUtils.getWopiFileUrl(ctx, decoded.fileInfo, decoded.userAuth));
-            const filterStatus = yield wopiClient.checkIpFilter(ctx, url);
-            if (0 === filterStatus) {
-              //todo false? (true because it passed checkIpFilter for wopi)
-              //todo use directIfIn
-              isInJwtToken = true;
-            } else {
-              errorDescription = 'access deny';
-            }
+            // a wopi source is attacker-supplied, so "we signed it" is not proof of trust; the boundary judges the destination and every hop
+            ({url, headers, kind: wopiKind, access_token: wopiAccessToken} = yield wopiUtils.getWopiFileUrl(ctx, decoded.fileInfo, decoded.userAuth));
+            isWopiSource = true;
           }
+        } else if (decoded.changesUrl) {
+          url = decoded.changesUrl;
+          isInJwtToken = signed.changesUrl === url;
+        } else if (decoded.document && -1 !== tenDownloadFileAllowExt.indexOf(decoded.document.fileType)) {
+          url = decoded.document.url;
+          isInJwtToken = !!signed.document && signed.document.url === url;
+        } else if (decoded.url && -1 !== tenDownloadFileAllowExt.indexOf(decoded.fileType)) {
+          url = decoded.url;
+          isInJwtToken = signed.url === url;
         } else if (!tenTokenEnableBrowser) {
           //todo token required
           if (decoded.url) {
             url = decoded.url;
-            isInJwtToken = true;
+            isInJwtToken = signed.url === url;
           }
         } else {
           errorDescription = 'access deny';
@@ -2966,22 +3086,33 @@ exports.downloadFile = function (req, res) {
         res.sendStatus(403);
         return;
       }
+      // a partially signed or malformed token can leave no usable source, and url.parse would then answer with a parser error instead of a refusal
+      // provenance was established for this url only, so a privileged fetch must not follow a redirect to one nobody signed
+      const beforeRedirect = isInJwtToken ? utils.blockPrivilegedRedirect : undefined;
+      if (!fromTemplate && ('string' !== typeof url || 0 === url.length)) {
+        ctx.logger.warn('Error downloadFile: the request resolved to no source url');
+        res.sendStatus(403);
+        return;
+      }
       if (fromTemplate) {
         ctx.logger.debug('downloadFile from file template: requested=%s template=%s', requestedTemplateExt, fromTemplate);
         const locale = constants.TEMPLATES_DEFAULT_LOCALE;
         const fileTemplatePath = pathModule.join(tenNewFileTemplate, locale, 'new.' + fromTemplate);
         res.sendFile(pathModule.resolve(fileTemplatePath));
       } else {
-        if (utils.canIncludeOutboxAuthorization(ctx, url)) {
+        // our own credential travels with the request, so it may only be attached to a url the token named
+        if (isInJwtToken && utils.canIncludeOutboxAuthorization(ctx, url)) {
           const secret = yield tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-          authorization = utils.fillJwtForRequest(ctx, {url}, secret, false);
+          authorization = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_DOWNLOAD, {url}, secret, false);
         }
-        const urlParsed = urlModule.parse(url);
-        const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
-        if (0 !== filterStatus) {
-          ctx.logger.warn('Error downloadFile checkIpFilter error: url = %s', url);
-          res.sendStatus(filterStatus);
-          return;
+        if (!isWopiSource) {
+          const urlParsed = urlModule.parse(url);
+          const filterStatus = yield* utils.checkHostFilter(ctx, urlParsed.hostname);
+          if (0 !== filterStatus) {
+            ctx.logger.warn('Error downloadFile checkIpFilter error: url = %s', url);
+            res.sendStatus(filterStatus);
+            return;
+          }
         }
 
         if (req.get('Range')) {
@@ -2991,16 +3122,16 @@ exports.downloadFile = function (req, res) {
           headers['Range'] = req.get('Range');
         }
 
-        const downloadResult = yield utils.downloadUrlPromise(
-          ctx,
-          url,
-          tenDownloadTimeout,
-          tenDownloadMaxBytes,
+        const downloadOptions = {
+          timeout: tenDownloadTimeout,
+          limit: tenDownloadMaxBytes,
           authorization,
           isInJwtToken,
-          headers,
-          true
-        );
+          returnStream: true
+        };
+        const downloadResult = yield isWopiSource
+          ? wopiEgress.download(ctx, url, {...downloadOptions, headers, kind: wopiKind, access_token: wopiAccessToken})
+          : utils.downloadUrlPromise(ctx, url, {...downloadOptions, headers, beforeRedirect});
         const response = downloadResult.response;
         stream = downloadResult.stream;
         // Sanitize Content-Disposition by removing control chars (prevents CRLF/header injection)
@@ -3057,25 +3188,174 @@ exports.downloadFile = function (req, res) {
     }
   });
 };
+// A failed start (the database, Redis or the queue) is retried like the close
+// (DocsCoServer getCloseSaveRetryDelay): nothing else picks up a SaveVersion row
+// but the next open. A failed publish goes, on the retry, into the queue's
+// reconnect buffer once the broker connection is gone (addTaskStore).
+// The retries run in the background: the caller gets the first attempt's
+// outcome as before, so that GC, which starts the saves one document after
+// another, is not held up by an outage.
 exports.saveFromChanges = function (ctx, docId, statusInfo, optFormat, opt_userId, opt_userIndex, opt_userLcid, opt_queue, opt_initShardKey) {
+  // A task that was published, or is still waiting for its confirm, is not published again by a retry.
+  // A task whose publish failed is published again as it is (task), with its save key: the broker may
+  // have it already (the connection dropped before the confirm), and the converter's result is matched
+  // to its save by that key (commandSfcCallback). A new task would make a second save.
+  const saveState = {published: false, publishing: null, task: null, shutdownAdded: false, otherSavePending: false};
+  // GC (and changes2forgotten) pass a queue of their own, and GC closes its queue after each run.
+  // A queue that lost its connection keeps a publish in memory and reports success, so a save task
+  // published on GC's queue during a RabbitMQ restart is lost when GC closes it, with no error and
+  // no retry. Every attempt publishes on this process's own queue, which reconnects and sends what
+  // it kept; a process without one (changes2forgotten) uses the caller's.
+  const saveQueue = docsCoServer.getTaskQueue() || opt_queue;
+  const startWith = startCtx => () =>
+    startSaveFromChanges(startCtx, docId, statusInfo, optFormat, opt_userId, opt_userIndex, opt_userLcid, saveQueue, opt_initShardKey, saveState);
   return co(function* () {
     try {
-      let startDate = null;
-      if (clientStatsD) {
-        startDate = new Date();
+      yield* startWith(ctx)();
+    } catch (e) {
+      // The retries outlive the caller, so they do not use what the caller may change. The context
+      // is copied now, while the caller still waits for this document: GC keeps one context for its
+      // whole batch and moves it to the next document (or tenant), and the queued task carries the
+      // context it is given.
+      try {
+        const retryCtx = copyContext(ctx);
+        retrySaveFromChanges(retryCtx, docId, startWith(retryCtx), saveState, e);
+      } catch (err) {
+        ctx.logger.error('Error saveFromChanges, no retry:', e, err);
       }
-      ctx.logger.debug('Start saveFromChanges');
-      //we do a select, because during the timeout the information could change
-      const selectRes = yield taskResult.select(ctx, docId);
-      const row = selectRes.length > 0 ? selectRes[0] : null;
-      if (row && row.status == commonDefines.FileStatus.SaveVersion && row.status_info == statusInfo) {
-        if (null == optFormat) {
-          optFormat = changeFormatByOrigin(ctx, row, constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML);
+    }
+  });
+};
+function copyContext(ctx) {
+  const copy = new operationContext.Context();
+  copy.initFromPubSub({ctx: ctx.toJSON()});
+  copy.config = ctx.config;
+  copy.secret = ctx.secret;
+  copy.license = ctx.license;
+  return copy;
+}
+// The first attempt waits this long for the queue to confirm the save task. A
+// confirm that does not come (the broker is unreachable but the connection is
+// not closed yet) is then waited for in the background, until the AMQP
+// heartbeat drops the connection: the publish fails, and the retry publishes
+// the task again, into the reconnect buffer.
+const SAVE_TASK_CONFIRM_TIMEOUT_MS = 10000;
+exports.SAVE_TASK_CONFIRM_TIMEOUT_MS = SAVE_TASK_CONFIRM_TIMEOUT_MS;
+// The background wait for that confirm ends after this long, for a connection
+// that nothing drops (no heartbeat): the retry then publishes the same task
+// again. Longer than a dropped connection takes to notice with RabbitMQ's
+// default heartbeat, so that the usual case still waits for it. A second copy
+// carries the same save key: its result is taken as a redelivery of the first.
+const SAVE_TASK_CONFIRM_MAX_WAIT_MS = 5 * 60 * 1000;
+exports.SAVE_TASK_CONFIRM_MAX_WAIT_MS = SAVE_TASK_CONFIRM_MAX_WAIT_MS;
+function settlesWithin(promise, ms) {
+  let timer;
+  const timeout = new Promise(resolve => {
+    timer = setTimeout(() => resolve(false), ms);
+  });
+  return Promise.race([
+    promise.then(
+      () => true,
+      () => true
+    ),
+    timeout
+  ]).finally(() => clearTimeout(timer));
+}
+// The shutdown entry this save added before a publish that did not go out (the
+// retry stopped or gave up): no result of this save will remove it (see
+// releaseShutdownEntry), and a shutdown would wait for it until its own timeout.
+function* releaseUnpublishedShutdownEntry(ctx, docId, saveState) {
+  if (!saveState.shutdownAdded || saveState.otherSavePending) {
+    // a newer save holds the row: its result removes the entry
+    return;
+  }
+  try {
+    yield docsCoServer.editorStat.removeShutdown(redisKeyShutdown, docId);
+    saveState.shutdownAdded = false;
+  } catch (err) {
+    ctx.logger.error('saveFromChanges: could not release the shutdown entry:', err);
+  }
+}
+function waitForSaveTaskConfirm(publishing) {
+  let timer;
+  const timeout = new Promise((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error(`save task not confirmed by the queue within ${SAVE_TASK_CONFIRM_TIMEOUT_MS} ms`);
+      err.code = 'SAVE_TASK_CONFIRM_TIMEOUT';
+      reject(err);
+    }, SAVE_TASK_CONFIRM_TIMEOUT_MS);
+  });
+  return Promise.race([publishing, timeout]).finally(() => clearTimeout(timer));
+}
+function retrySaveFromChanges(ctx, docId, start, saveState, firstError) {
+  return co(function* () {
+    let error = firstError;
+    let failed = 0;
+    for (let attempt = 2; ; ++attempt) {
+      // The attempts are numbered in all the lines alike; a wait for a late confirm is one of them.
+      const lastAttempt = attempt - 1;
+      if ('SAVE_TASK_CONFIRM_TIMEOUT' === error.code && saveState.publishing) {
+        // Not a failure: the publish can still be confirmed. A failed attempt
+        // would raise the next wait, which then starts only after the
+        // connection drops (heartbeat) and is back.
+        ctx.logger.warn('saveFromChanges is waiting for the queue to confirm the save task (attempt %d):', lastAttempt, error);
+        if (!(yield settlesWithin(saveState.publishing, SAVE_TASK_CONFIRM_MAX_WAIT_MS))) {
+          // Nothing dropped the connection: this wait is a failed attempt, and the next one publishes the same task again.
+          saveState.publishing = null;
+          error = new Error(`save task still not confirmed by the queue after ${SAVE_TASK_CONFIRM_MAX_WAIT_MS} ms more`);
+          continue;
         }
-        if (opt_initShardKey) {
-          ctx.setShardKey(sqlBase.DocumentAdditional.prototype.getShardKey(row.additional));
-          ctx.setWopiSrc(sqlBase.DocumentAdditional.prototype.getWopiSrc(row.additional));
+      } else {
+        ++failed;
+        if (failed >= docsCoServer.CLOSE_SAVE_RETRY_MAX_ATTEMPTS) {
+          ctx.logger.error('Error saveFromChanges, giving up after %d attempts:', lastAttempt, error);
+          yield* releaseUnpublishedShutdownEntry(ctx, docId, saveState);
+          return;
         }
+        const delay = docsCoServer.getCloseSaveRetryDelay(failed);
+        ctx.logger.warn('Error saveFromChanges, attempt %d, next in %d ms:', lastAttempt, delay, error);
+        yield utils.sleep(delay);
+      }
+      try {
+        const started = yield* start();
+        if (started) {
+          ctx.logger.info('saveFromChanges done on attempt %d', attempt);
+        } else {
+          ctx.logger.info('saveFromChanges retry stopped on attempt %d: the save is no longer pending', attempt);
+          yield* releaseUnpublishedShutdownEntry(ctx, docId, saveState);
+        }
+        return;
+      } catch (e) {
+        error = e;
+      }
+    }
+  }).catch(err => ctx.logger.error('Error saveFromChanges retry:', err));
+}
+/**
+ * @returns {boolean} false if the row is no longer this save's (nothing was published)
+ */
+function* startSaveFromChanges(ctx, docId, statusInfo, optFormat, opt_userId, opt_userIndex, opt_userLcid, opt_queue, opt_initShardKey, saveState) {
+  let startDate = null;
+  if (clientStatsD) {
+    startDate = new Date();
+  }
+  ctx.logger.debug('Start saveFromChanges');
+  if (!saveState.published && !saveState.publishing) {
+    //we do a select, because during the timeout the information could change
+    const selectRes = yield taskResult.select(ctx, docId);
+    const row = selectRes.length > 0 ? selectRes[0] : null;
+    if (row && row.status == commonDefines.FileStatus.SaveVersion && row.status_info == statusInfo) {
+      if (null == optFormat) {
+        optFormat = changeFormatByOrigin(ctx, row, constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML);
+      }
+      if (opt_initShardKey) {
+        ctx.setShardKey(sqlBase.DocumentAdditional.prototype.getShardKey(row.additional));
+        ctx.setWopiSrc(sqlBase.DocumentAdditional.prototype.getWopiSrc(row.additional));
+      }
+      if (saveState.task) {
+        // the retry's own context (the first attempt's can describe another document by now)
+        saveState.task.setCtx(ctx);
+      } else {
         const cmd = new commonDefines.InputCommand();
         cmd.setCommand('sfc');
         cmd.setDocId(docId);
@@ -3090,27 +3370,48 @@ exports.saveFromChanges = function (ctx, docId, statusInfo, optFormat, opt_userI
         cmd.setWopiParams(wopiClient.parseWopiCallback(ctx, userAuthStr, row.callback));
         addPasswordToCmd(ctx, cmd, row && row.password, row && row.change_id);
         addOriginFormat(ctx, cmd, row);
+        setDelimiterByOutputFormat(cmd);
         yield* addRandomKeyTaskCmd(ctx, cmd);
         const queueData = getSaveTask(ctx, cmd);
         queueData.setFromChanges(true);
-        yield* docsCoServer.addTask(queueData, constants.QUEUE_PRIORITY_NORMAL, opt_queue);
-        if (docsCoServer.getIsShutdown()) {
-          yield docsCoServer.editorStat.addShutdown(redisKeyShutdown, docId);
-        }
-        ctx.logger.debug('AddTask saveFromChanges');
-      } else {
-        if (row) {
-          ctx.logger.debug('saveFromChanges status mismatch: row: %d; %d; expected: %d', row.status, row.status_info, statusInfo);
-        }
+        saveState.task = queueData;
       }
-      if (clientStatsD) {
-        clientStatsD.timing('coauth.saveFromChanges', new Date() - startDate);
+      // Before the publish, so that a shutdown waits for this save even when the confirm is slow.
+      if (docsCoServer.getIsShutdown() && !saveState.shutdownAdded) {
+        yield docsCoServer.editorStat.addShutdown(redisKeyShutdown, docId);
+        saveState.shutdownAdded = true;
       }
-    } catch (e) {
-      ctx.logger.error('Error saveFromChanges:', e);
+      saveState.publishing = co(docsCoServer.addTask(saveState.task, constants.QUEUE_PRIORITY_NORMAL, opt_queue));
+      // its failure is taken below, or by the retry that waits for it
+      saveState.publishing.catch(() => {});
+    } else {
+      if (row) {
+        ctx.logger.debug('saveFromChanges status mismatch: row: %d; %d; expected: %d', row.status, row.status_info, statusInfo);
+      }
+      // a newer save holds the row: its result releases the document's shutdown entry
+      saveState.otherSavePending = !!row && row.status == commonDefines.FileStatus.SaveVersion;
+      return false;
     }
-  });
-};
+  }
+  if (!saveState.published) {
+    try {
+      yield waitForSaveTaskConfirm(saveState.publishing);
+    } catch (err) {
+      if ('SAVE_TASK_CONFIRM_TIMEOUT' !== err.code) {
+        // not published: the retry publishes the task again
+        saveState.publishing = null;
+      }
+      throw err;
+    }
+    saveState.publishing = null;
+    saveState.published = true;
+  }
+  ctx.logger.debug('AddTask saveFromChanges');
+  if (clientStatsD) {
+    clientStatsD.timing('coauth.saveFromChanges', new Date() - startDate);
+  }
+  return true;
+}
 
 async function processWopiSaveAs(ctx, cmd) {
   let res;
@@ -3120,15 +3421,16 @@ async function processWopiSaveAs(ctx, cmd) {
     const suggestedExt = `.${formatChecker.getStringFromFormat(cmd.getOutputFormat())}`;
     const suggestedTarget = cmd.getSaveAsPath();
     const storageFilePath = `${cmd.getDocId()}${cmd.getSaveKey()}/${cmd.getOutputPath()}`;
-    const stream = await storage.createReadStream(ctx, storageFilePath);
+    const metadata = await storage.headObject(ctx, storageFilePath);
+    const streamFactory = () => storage.createReadStream(ctx, storageFilePath);
     const {wopiSrc, access_token} = info.wopiParams.userAuth;
     res = await wopiClient.putRelativeFile(
       ctx,
       wopiSrc,
       access_token,
       null,
-      stream.readStream,
-      stream.contentLength,
+      streamFactory,
+      metadata.ContentLength,
       suggestedExt,
       suggestedTarget,
       false
