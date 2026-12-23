@@ -175,7 +175,7 @@ function expectCompleted(operationId = 'save-key') {
 // putFailures: how the next PutFile requests fail, in order: an HTTP status, or
 // 'timeout' for an error without one (as axios reports a timeout or a refused connection).
 function fakeWopiHost({tokenValid = true, putFailures = []} = {}) {
-  const host = {locked: true, tokenValid, puts: 0, unlocks: 0};
+  const host = {locked: true, tokenValid, puts: 0, unlocks: 0, unlockRequests: []};
   const failures = [...putFailures];
   jest.spyOn(wopiClient, 'parseWopiCallback').mockReturnValue({
     userAuth: {wopiSrc: 'https://wopi.example.test/wopi/files/1', access_token: 'token', mode: 'edit'},
@@ -201,6 +201,7 @@ function fakeWopiHost({tokenValid = true, putFailures = []} = {}) {
       }
     } else if ('UNLOCK' === override) {
       host.unlocks++;
+      host.unlockRequests.push({uri: args[1], headers: args[2].headers});
     } else {
       throw new Error(`unexpected WOPI request ${override}`);
     }
@@ -850,7 +851,8 @@ describe('final-save retries converge', () => {
       expect.objectContaining({
         commonInfo: expect.objectContaining({lockId: 'lock'}),
         userAuth: expect.objectContaining({access_token: 'token'})
-      })
+      }),
+      false
     );
     expect(unlock).toHaveBeenCalledTimes(1);
     expect(canvasservice.commandOpenStartPromise).not.toHaveBeenCalled();
@@ -2826,5 +2828,213 @@ describe('final-save retries converge', () => {
     if (wopi) {
       expect(row.callback).toContain('unlockId');
     }
+  });
+
+  describe('WOPI: the UNLOCK tells the host that a final save was held back', () => {
+    const SAVE_STATUS_HEADER = 'X-EuroOffice-SaveStatus';
+    const forgottenDir = config.get('services.CoAuthoring.server.forgottenfiles');
+    const partialFile = `${DOC_ID}/${utils.getForgottenPartialName(config.get('services.CoAuthoring.server.forgottenfilesname'))}.docx`;
+    const corrupted = (overrides = {}) => queued({status_info: constants.CONVERT_CORRUPTED, ...overrides});
+    // What the host receives, by header name as sent.
+    const saveStatuses = host => host.unlockRequests.map(({headers}) => headers[SAVE_STATUS_HEADER]);
+    const hasSaveStatusHeader = ({headers}) => Object.keys(headers).some(name => name.toLowerCase() === SAVE_STATUS_HEADER.toLowerCase());
+    const keepPartialFile = () => storage.listObjects.mockImplementation(async (_ctx, _path, dir) => (dir === forgottenDir ? [partialFile] : []));
+
+    test('after a held-back save, without a PutFile', async () => {
+      const host = fakeWopiHost();
+
+      await deliver(corrupted());
+
+      expect(host.puts).toBe(0);
+      expect(storage.copyObject).toHaveBeenCalledWith(expect.anything(), expect.any(String), partialFile, undefined, forgottenDir);
+      expect(saveStatuses(host)).toEqual(['corrupted']);
+      expect(row).toBeNull();
+      expect(delayed).toHaveLength(0);
+    });
+
+    test('when the cleanup fails before the UNLOCK and the queued retry finishes it', async () => {
+      const host = fakeWopiHost();
+      jest.spyOn(docsCoServer.editorData, 'cleanDocumentOnExit').mockRejectedValueOnce(new Error('editor data unavailable'));
+
+      await deliver(corrupted());
+      expect(host.unlocks).toBe(0);
+      expect(delayed).toHaveLength(1);
+
+      expect(await drainRetries()).toBe(1);
+      expect(saveStatuses(host)).toEqual(['corrupted']);
+      expect(row).toBeNull();
+    });
+
+    test('again when the cleanup fails after the UNLOCK, although the host answers 409', async () => {
+      const host = fakeWopiHost();
+      storage.deletePath.mockRejectedValueOnce(new Error('cache storage unavailable'));
+
+      await deliver(corrupted());
+      expect(await drainRetries()).toBe(1);
+
+      expect(host.locked).toBe(false);
+      expect(saveStatuses(host)).toEqual(['corrupted', 'corrupted']);
+      expect(row).toBeNull();
+      expect(delayed).toHaveLength(0);
+    });
+
+    // A restart: the broker redelivers the original message, which carries no
+    // retry state, and only the task row shows how far the save came.
+    test.each([
+      ['restored and marked declined', 'editor data', SaveVersion, 0],
+      ['claimed for its cleanup', 'cache storage', UpdateVersion, 1]
+    ])('when the original message is redelivered to a row %s', async (_name, failing, status, unlocksBefore) => {
+      const host = fakeWopiHost();
+      if ('editor data' === failing) {
+        jest.spyOn(docsCoServer.editorData, 'cleanDocumentOnExit').mockRejectedValueOnce(new Error('stopped'));
+      } else {
+        storage.deletePath.mockRejectedValueOnce(new Error('stopped'));
+      }
+      const original = corrupted();
+      await deliver(original);
+      delayed.length = 0;
+      expect(row.status).toBe(status);
+      expect(finalSaveMarkers().at(-1)).toEqual(expect.objectContaining({phase: 'declined'}));
+      expect(host.unlocks).toBe(unlocksBefore);
+
+      await deliver(original);
+
+      expect(host.puts).toBe(0);
+      expect(saveStatuses(host)).toEqual(Array(unlocksBefore + 1).fill('corrupted'));
+      expect(row).toBeNull();
+    });
+
+    test.each([
+      [2, 'token-of-first'],
+      [3, 'token-of-second']
+    ])('with the token of the last editor who made a change (user index %d)', async (userindex, token) => {
+      const host = fakeWopiHost();
+      wopiClient.parseWopiCallback.mockRestore();
+      sqlBase.UserCallback.prototype.getCallbackByUserIndex.mockRestore();
+      const wopiSrc = 'https://wopi.example.test/wopi/files/1';
+      row.callback = [
+        [1, {lockId: 'lock', fileInfo: {SupportsLocks: true, SupportsUpdate: true, BaseFileName: 'document.docx'}}],
+        [2, {wopiSrc, access_token: 'token-of-first', mode: 'edit'}],
+        [3, {wopiSrc, access_token: 'token-of-second', mode: 'edit'}]
+      ]
+        .map(([index, value]) => {
+          const callback = new sqlBase.UserCallback();
+          callback.fromValues(index, JSON.stringify(value));
+          return callback.toSQLInsert();
+        })
+        .join('');
+
+      await deliver(corrupted({userindex}));
+
+      expect(saveStatuses(host)).toEqual(['corrupted']);
+      expect(host.unlockRequests[0].uri).toBe(`${wopiSrc}?access_token=${token}`);
+    });
+
+    test('and the save completes when the host refuses that UNLOCK', async () => {
+      const host = fakeWopiHost({tokenValid: false});
+
+      const {ack} = await deliver(corrupted());
+
+      expect(ack).toHaveBeenCalledTimes(1);
+      expect(saveStatuses(host)).toEqual(['corrupted']);
+      expect(row).toBeNull();
+      expect(delayed).toHaveLength(0);
+    });
+
+    test('but sends no UNLOCK while the partial output is not stored', async () => {
+      const host = fakeWopiHost();
+      storage.copyObject.mockRejectedValue(new Error('forgotten storage unavailable'));
+
+      await deliver(corrupted());
+      await drainRetries({limit: 100});
+
+      expect(errors.some(message => message.includes('giving up'))).toBe(true);
+      expect(host.unlocks).toBe(0);
+    });
+
+    test('but not for a save that an older version had already sent to the host', async () => {
+      const host = fakeWopiHost();
+      row.status = UpdateVersion;
+      row.status_info = commonDefines.CALLBACK_ACCEPTED_STATUS_INFO;
+      const data = new sqlBase.DocumentAdditional();
+      data.data.push({[MARKER]: {operationId: 'save-key', phase: 'accepted', openFromForgotten: false, since: now}});
+      row.additional += data.toSQLInsert();
+
+      await deliver(corrupted());
+
+      expect(storage.copyObject).not.toHaveBeenCalled();
+      expect(host.unlocks).toBe(1);
+      expect(host.unlockRequests.some(hasSaveStatusHeader)).toBe(false);
+      expectCompleted();
+    });
+
+    test.each([
+      ['a saved session', {}, {}],
+      ['a PutFile refused with 409', {putFailures: [409]}, {}],
+      ['a PutFile refused with 401', {putFailures: [401]}, {}],
+      ['a session without edits', {}, {status_info: constants.EDITOR_CHANGES}]
+    ])('but not after %s, with or without a held-back copy from before', async (_name, hostOptions, overrides) => {
+      const initialRow = {...row};
+      for (const withPartialFile of [false, true]) {
+        row = {...initialRow};
+        if (withPartialFile) {
+          keepPartialFile();
+        }
+        const host = fakeWopiHost(hostOptions);
+
+        await deliver(queued(overrides));
+
+        expect(host.unlocks).toBe(1);
+        expect(host.unlockRequests.some(hasSaveStatusHeader)).toBe(false);
+      }
+    });
+
+    test('but not in the next session on the same document', async () => {
+      const initialRow = {...row};
+      const host = fakeWopiHost();
+      await deliver(corrupted());
+      keepPartialFile();
+      for (const overrides of [{status_info: constants.EDITOR_CHANGES}, {savekey: 'next-save'}]) {
+        row = {...initialRow};
+        host.locked = true;
+        await deliver(queued(overrides));
+      }
+
+      expect(host.puts).toBe(1);
+      expect(saveStatuses(host)).toEqual(['corrupted', undefined, undefined]);
+    });
+
+    test('but not when a held-back forcesave is followed by a good final save', async () => {
+      const host = fakeWopiHost();
+      row.status = Ok;
+      row.status_info = constants.NO_ERROR;
+      await deliver(
+        corrupted({c: 'sfcm', forcesave: new commonDefines.CForceSaveData({type: commonDefines.c_oAscForceSaveTypes.Timeout, time: now})})
+      );
+      expect(host.puts).toBe(0);
+      expect(host.unlocks).toBe(0);
+
+      row.status = SaveVersion;
+      row.status_info = 12;
+      await deliver(queued());
+
+      expect(host.puts).toBe(1);
+      expect(host.unlocks).toBe(1);
+      expect(host.unlockRequests.some(hasSaveStatusHeader)).toBe(false);
+    });
+
+    test.each(['{"error":0}', '{"error":1}'])('but a callback integration that answers %s only gets its status', async answer => {
+      const post = jest.spyOn(wopiEgress, 'post');
+      docsCoServer.sendServerRequest.mockResolvedValue(answer);
+
+      await deliver(corrupted());
+
+      expect(docsCoServer.sendServerRequest).toHaveBeenCalledTimes(1);
+      const output = docsCoServer.sendServerRequest.mock.calls[0][2];
+      expect(output.getStatus()).toBe(docsCoServer.c_oAscServerStatus.Corrupted);
+      expect(output.getUrl()).toBe('https://storage.example.test/signed');
+      expect(post).not.toHaveBeenCalled();
+      expect(delayed).toHaveLength(0);
+    });
   });
 });

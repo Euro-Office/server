@@ -1714,14 +1714,14 @@ function* bindEvents(ctx, docId, callback, baseUrl, opt_userAction, opt_userData
   }
   return null;
 }
-const unlockWopiDoc = co.wrap(function* (ctx, docId, opt_userIndex, opt_changesMask) {
+const unlockWopiDoc = co.wrap(function* (ctx, docId, opt_userIndex, opt_changesMask, opt_saveHeldBack) {
   let unlockInfo;
   const unlock = async lockedRow => {
     const getRes = opt_changesMask ? getCallbackFromRow(ctx, lockedRow, opt_userIndex) : await getCallback(ctx, docId, opt_userIndex);
     if (getRes?.wopiParams?.userAuth && 'view' !== getRes.wopiParams.userAuth.mode) {
       // Unlock is best effort: a retry may get 409 (already unlocked), and an
       // expired lock or token must not prevent a save from completing.
-      if (await wopiClient.unlock(ctx, getRes.wopiParams)) {
+      if (await wopiClient.unlock(ctx, getRes.wopiParams, opt_saveHeldBack)) {
         unlockInfo = wopiClient.getWopiUnlockMarker(getRes.wopiParams);
       }
     }
@@ -1755,7 +1755,8 @@ const unlockWopiDoc = co.wrap(function* (ctx, docId, opt_userIndex, opt_changesM
 // and the changes are deleted only while it still does.
 // opt_cleanupOptions: {preserveSavedClaim} keeps the saved-state entries a
 // final save still in flight needs (see savedState.js); {skipWopiUnlock} skips
-// the WOPI UNLOCK (and its task-row update) at the end.
+// the WOPI UNLOCK (and its task-row update) at the end; {saveHeldBack} tells the
+// host with that UNLOCK that the output of the final save was held back.
 function* cleanDocumentOnExit(ctx, docId, deleteChanges, opt_userIndex, opt_savedClaimId, opt_changesMask, opt_cleanupOptions) {
   const preserveSavedClaim = opt_cleanupOptions?.preserveSavedClaim === true;
   if (opt_changesMask) {
@@ -1803,7 +1804,7 @@ function* cleanDocumentOnExit(ctx, docId, deleteChanges, opt_userIndex, opt_save
   if (opt_cleanupOptions?.skipWopiUnlock === true) {
     return true;
   }
-  return yield unlockWopiDoc(ctx, docId, opt_userIndex, opt_changesMask);
+  return yield unlockWopiDoc(ctx, docId, opt_userIndex, opt_changesMask, opt_cleanupOptions?.saveHeldBack === true);
 }
 /**
  * Clean up after the final viewer leaves, while preserving a saved-state claim

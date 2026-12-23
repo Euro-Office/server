@@ -2518,7 +2518,12 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
           false,
           callbackUserIndex,
           savedClaimed ? savedClaimId : undefined,
-          tracked && row ? (resumeForgottenCleanup ? {...updateMask, status: row.status, statusInfo: row.status_info} : updateMask) : undefined
+          tracked && row ? (resumeForgottenCleanup ? {...updateMask, status: row.status, statusInfo: row.status_info} : updateMask) : undefined,
+          // Normally the partial output is stored by now; after a takeover from
+          // an older version it can have been handled differently.  The
+          // converter's status travels with the command, so a retry or a
+          // redelivery tells the host too.
+          isErrorCorrupted ? {saveHeldBack: true} : undefined
         );
         if (cleanupResult === true) {
           // Keep the saved-state claim pending until cache cleanup completes.

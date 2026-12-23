@@ -417,6 +417,30 @@ describe('WOPI SSRF (WOPI SSRF)', () => {
       expect(deniedHits.length).toBe(before);
     });
 
+    it.each([
+      [true, 'corrupted'],
+      [false, undefined]
+    ])('unlock sends the held-back save header to the host only when asked (%s)', async (saveHeldBack, expected) => {
+      const received = [];
+      const server = http.createServer((req, res) => {
+        received.push(req.headers);
+        res.end();
+      });
+      await listen(server, ALLOWED_HOST);
+      try {
+        const wopiParams = {
+          commonInfo: {lockId: 'l', fileInfo: {SupportsLocks: true}},
+          userAuth: {wopiSrc: `http://${ALLOWED_HOST}:${server.address().port}/wopi`, access_token: 'tok'}
+        };
+        await expect(wopiClient.unlock(ctx, wopiParams, saveHeldBack)).resolves.toBe(true);
+      } finally {
+        await close(server);
+      }
+      expect(received).toHaveLength(1);
+      expect(received[0]['x-wopi-override']).toBe('UNLOCK');
+      expect(received[0]['x-eurooffice-savestatus']).toBe(expected);
+    });
+
     it('putRelativeFile reaches an allowed host', async () => {
       const before = allowedHits.length;
       const res = await wopiClient.putRelativeFile(ctx, `http://${ALLOWED_HOST}:${allowedPort}/wopi`, 'tok', Buffer.from('x'), undefined, 1, '.docx');
