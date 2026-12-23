@@ -39,7 +39,7 @@ describe('WOPI uploads opened by a function', () => {
 
   test('putRelativeFile sends the opened stream', async () => {
     const {post, readStream, openStream} = setup();
-    await wopiClient.putRelativeFile(ctx, 'https://wopi.example/wopi/files/1', 't', undefined, openStream, 1, '.docx');
+    await wopiClient.putRelativeFile(ctx, 'https://wopi.example/wopi/files/1', {access_token: 't'}, undefined, openStream, 1, '.docx');
     expect(openStream).toHaveBeenCalledTimes(1);
     expect(post.mock.calls[0][2].dataStream).toBe(readStream);
   });

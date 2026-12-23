@@ -130,19 +130,22 @@ function destinationError(uri, status) {
 }
 
 // CheckFileInfo redirects name a new WOPISrc, whose requests still need the access_token the old url carried
-function hopUri(kind, next, access_token) {
-  if ('checkFileInfo' !== kind || !access_token) {
+function hopUri(kind, next, auth) {
+  if ('checkFileInfo' !== kind || !wopiUtils.hasCredential(auth)) {
     return next.toString();
   }
   const rUrl = new URL(next.toString());
   rUrl.search = '';
-  return `${rUrl.toString()}?access_token=${encodeURIComponent(access_token)}`;
+  return wopiUtils.getWopiUri(rUrl.toString(), auth);
 }
 
 // FileUrl and TemplateSource are plain downloads, and the contents credential belongs to the WOPI host rather than to whatever it redirected to
-async function hopHeaders(ctx, kind, origin, next, uri, headers, access_token) {
+async function hopHeaders(ctx, kind, origin, next, uri, headers, auth) {
   const base = wopiUtils.withoutUrlBoundHeaders(headers);
-  if (!access_token || 'fileUrl' === kind || 'templateSource' === kind) {
+  for (const name of Object.keys(wopiUtils.getAccessHeaders(auth))) {
+    delete base[name];
+  }
+  if (!wopiUtils.hasCredential(auth) || 'fileUrl' === kind || 'templateSource' === kind) {
     return base;
   }
   // once the chain leaves the origin the credential was issued for, it never comes back, however the later hops are shaped
@@ -150,7 +153,7 @@ async function hopHeaders(ctx, kind, origin, next, uri, headers, access_token) {
     ctx.logger.debug('wopi redirect drops the contents credential: issued for %s, hop goes to %s', origin, next.origin);
     return base;
   }
-  await wopiUtils.fillStandardHeaders(ctx, base, uri, access_token);
+  await wopiUtils.fillAuthHeaders(ctx, base, uri, auth);
   return base;
 }
 
@@ -267,12 +270,14 @@ function remainingTimeout(timeout, deadline) {
  * @param {Object} opts - Request options passed on to downloadUrlPromise
  * @param {string} [opts.kind] - Which WOPI resource this is: `checkFileInfo`, `contents`, `fileUrl` or `templateSource`
  * @param {string} [opts.access_token] - Token of a signed resource, re-applied per hop according to `kind`
+ * @param {string} [opts.access_header] - Header lines the host asked for instead of the token, re-applied like it
  * @param {boolean} [opts.mayPin] - The request opens a document with an access token, so its host may become the pinned one
  * @param {string|null} [opts.pinnedOrigin] - The pin to judge against instead of reading the store
  * @returns {Promise<*>} whatever downloadUrlPromise resolves to for the final hop
  * @throws {Error} when the destination or a hop is refused, the chain loops, or the whole operation runs out of time
  */
-async function download(ctx, uri, {kind, access_token, headers, timeout, mayPin, pinnedOrigin, ...rest} = {}) {
+async function download(ctx, uri, {kind, access_token, access_header, headers, timeout, mayPin, pinnedOrigin, ...rest} = {}) {
+  const auth = {access_token, access_header};
   const first = await evaluateDestination(ctx, uri, {mayPin, pinnedOrigin});
   if (0 !== first.status) {
     throw destinationError(uri, first.status);
@@ -319,7 +324,7 @@ async function download(ctx, uri, {kind, access_token, headers, timeout, mayPin,
       throw new Error(`WOPI redirect refused: too many hops or a loop at ${next.toString()}`);
     }
     seen.add(next.toString());
-    const target = hopUri(kind, next, access_token);
+    const target = hopUri(kind, next, auth);
     // a hop on the same scheme, host and port is the same WOPI host, so it may pin like the first request
     const policy = await evaluateDestination(ctx, target, {mayPin: mayPin && credentialOrigin === next.origin, pinnedOrigin});
     if (0 !== policy.status) {
@@ -329,7 +334,7 @@ async function download(ctx, uri, {kind, access_token, headers, timeout, mayPin,
     current = {
       uri: target,
       filterAllowIPs: policy.filterAllowIPs,
-      headers: await hopHeaders(ctx, kind, credentialOrigin, next, target, current.headers, access_token)
+      headers: await hopHeaders(ctx, kind, credentialOrigin, next, target, current.headers, auth)
     };
   }
 }
