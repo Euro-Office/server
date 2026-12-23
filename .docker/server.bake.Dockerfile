@@ -87,5 +87,10 @@ FROM web-base AS server
 
     ENV APP_NAME=${COMPANY_NAME}
 
+    # The editors' About text for the admin panel About page (AdminPanel/client/aboutHtml.js)
+    COPY web-apps/build/about-html.mjs /web-apps/build/
+    COPY web-apps/theme/euro-office/meta/about.json /web-apps/theme/euro-office/meta/
+    # Changes on every commit, so declared after the cacheable steps
+    ARG BUILD_COMMITS
     RUN cd /server/AdminPanel/client && \
         npm run build

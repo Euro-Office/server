@@ -8,6 +8,7 @@ const HtmlWebpackPlugin = require('html-webpack-plugin');
 const CopyPlugin = require('copy-webpack-plugin');
 const webpack = require('webpack');
 const dotenv = require('dotenv');
+const {ABOUT_SCRIPT, renderAbout} = require('./aboutHtml');
 
 const outputDir = process.env.BUILD_ROOT ? path.resolve(process.env.BUILD_ROOT, 'build') : path.resolve(__dirname, 'build');
 
@@ -19,6 +20,11 @@ module.exports = (env, argv) => {
   // Load environment variables from .env.development only in development mode
   if (mode === 'development') {
     dotenv.config({path: '.env.development'});
+  }
+
+  const about = renderAbout();
+  if (!about) {
+    console.warn(`[adminpanel] ${ABOUT_SCRIPT} not found, the About page only links the sources`);
   }
 
   return {
@@ -99,7 +105,8 @@ module.exports = (env, argv) => {
       }),
       new webpack.DefinePlugin({
         'process.env.REACT_APP_BACKEND_URL': JSON.stringify(process.env.REACT_APP_BACKEND_URL),
-        'process.env.APP_NAME': JSON.stringify(appName)
+        'process.env.APP_NAME': JSON.stringify(appName),
+        'process.env.ABOUT': JSON.stringify(about)
       })
     ],
 
