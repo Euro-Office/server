@@ -73,6 +73,7 @@ const cfgMaxDownloadBytes = config.get('FileConverter.converter.maxDownloadBytes
 const cfgDownloadTimeout = config.get('FileConverter.converter.downloadTimeout');
 const cfgDownloadAttemptMaxCount = config.get('FileConverter.converter.downloadAttemptMaxCount');
 const cfgDownloadAttemptDelay = config.get('FileConverter.converter.downloadAttemptDelay');
+const cfgDownloadFromStorageConcurrency = config.get('FileConverter.converter.downloadFromStorageConcurrency');
 const cfgFontDir = config.get('FileConverter.converter.fontDir');
 const cfgPresentationThemesDir = config.get('FileConverter.converter.presentationThemesDir');
 const cfgX2tPath = config.get('FileConverter.converter.x2tPath');
@@ -608,13 +609,27 @@ function* downloadFileFromStorage(ctx, strPath, dir, opt_specialDir) {
   for (let i = 0; i < dirsToCreate.length; ++i) {
     fs.mkdirSync(dirsToCreate[i]);
   }
-  //download
-  //todo Promise.all
-  for (let i = 0; i < list.length; ++i) {
-    const file = list[i];
-    const fileRel = storage.getRelativePath(strPath, file);
-    const data = yield storage.getObject(ctx, file, opt_specialDir);
-    fs.writeFileSync(path.join(dir, fileRel), data);
+  //download: a few files at a time (a document can have hundreds of images), each one
+  //streamed to disk instead of read into memory first
+  let next = 0;
+  const downloadNext = async () => {
+    while (next < list.length) {
+      const file = list[next++];
+      const fileRel = storage.getRelativePath(strPath, file);
+      try {
+        const {readStream} = await storage.createReadStream(ctx, file, opt_specialDir);
+        await pipeline(readStream, fs.createWriteStream(path.join(dir, fileRel)));
+      } catch (err) {
+        next = list.length; //stop the other downloads
+        throw err;
+      }
+    }
+  };
+  //wait for every download to end before failing, so none still writes while the caller removes the folder
+  const results = yield Promise.allSettled(Array.from({length: Math.min(Math.max(1, cfgDownloadFromStorageConcurrency), list.length)}, downloadNext));
+  const failed = results.find(result => result.status === 'rejected');
+  if (failed) {
+    throw failed.reason;
   }
   return list.length;
 }

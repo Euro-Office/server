@@ -556,6 +556,7 @@
       },
       "downloadAttemptMaxCount": 3,
       "downloadAttemptDelay": 1000,
+      "downloadFromStorageConcurrency": 8,
       "maxprocesscount": 1,
       "workercount": null,
       "fontDir": "null",
