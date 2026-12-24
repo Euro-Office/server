@@ -6,6 +6,7 @@ const co = require('../../FileConverter/node_modules/co');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const {Readable} = require('stream');
 const operationContext = require('../../Common/sources/operationContext');
 const storage = require('../../Common/sources/storage/storage-base');
 const converter = require('../../FileConverter/sources/converter');
@@ -25,14 +26,38 @@ describe('downloadFileFromStorage', () => {
     jest
       .spyOn(storage, 'listObjects')
       .mockResolvedValue(['doc/Editor.bin', 'doc/media/image1.png', 'doc_1/output.docx', 'doc_2/changes.zip', 'doc2/Editor.bin']);
-    const getObject = jest.spyOn(storage, 'getObject').mockImplementation(async (_ctx, file) => Buffer.from(file));
+    const createReadStream = jest
+      .spyOn(storage, 'createReadStream')
+      .mockImplementation(async (_ctx, file) => ({readStream: Readable.from([Buffer.from(file)])}));
 
     const count = await co(converter.downloadFileFromStorage(operationContext.global, 'doc', dir));
 
     expect(count).toBe(2);
-    expect(getObject.mock.calls.map(call => call[1])).toEqual(['doc/Editor.bin', 'doc/media/image1.png']);
+    expect(createReadStream.mock.calls.map(call => call[1]).sort()).toEqual(['doc/Editor.bin', 'doc/media/image1.png']);
     expect(fs.readFileSync(path.join(dir, 'Editor.bin'), 'utf8')).toBe('doc/Editor.bin');
     expect(fs.readFileSync(path.join(dir, 'media', 'image1.png'), 'utf8')).toBe('doc/media/image1.png');
     expect(fs.readdirSync(dir).sort()).toEqual(['Editor.bin', 'media']);
+  });
+
+  test('reports a failed download only after the other downloads have ended', async () => {
+    jest.spyOn(storage, 'listObjects').mockResolvedValue(['doc/slow.png', 'doc/missing.png']);
+    let slowEnded = false;
+    jest.spyOn(storage, 'createReadStream').mockImplementation(async (_ctx, file) => {
+      if (file === 'doc/missing.png') {
+        throw new Error('no such key');
+      }
+      const readStream = Readable.from(
+        (async function* () {
+          await new Promise(resolve => setTimeout(resolve, 100));
+          yield 'data';
+          slowEnded = true;
+        })()
+      );
+      return {readStream};
+    });
+
+    await expect(co(converter.downloadFileFromStorage(operationContext.global, 'doc', dir))).rejects.toThrow('no such key');
+
+    expect(slowEnded).toBe(true);
   });
 });
