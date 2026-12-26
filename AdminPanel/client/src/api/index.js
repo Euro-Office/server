@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import {getApiBasePath, getDocServicePath} from '../utils/paths';
 
 const API_BASE_PATH = getApiBasePath();
@@ -251,3 +256,46 @@ export const getForgotten = async docId => {
     name: docId.split('/').pop() || docId
   };
 };
+
+const requestFonts = async (path = '', options = {}) => {
+  const response = await safeFetch(`${API_BASE_PATH}/fonts${path}`, {credentials: 'include', ...options});
+  if (response.ok) return response.json();
+  if (response.status === 401) throw new Error('UNAUTHORIZED');
+  let errorData = {};
+  try {
+    errorData = await response.json();
+  } catch {
+    // JSON parsing failed, use default message
+  }
+  const defaultMessage = response.status === 413 ? 'The file is too large' : `The request failed (${response.status})`;
+  const error = new Error(errorData.error || defaultMessage);
+  error.status = response.status;
+  error.regeneration = errorData.status;
+  throw error;
+};
+
+export const fetchFonts = async () => (await requestFonts()).fonts;
+
+export const uploadFont = file =>
+  requestFonts('', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/octet-stream', 'X-Font-Name': encodeURIComponent(file.name)},
+    body: file
+  });
+
+export const deleteFont = name => requestFonts(`/${encodeURIComponent(name)}`, {method: 'DELETE'});
+
+export const fetchFontFamilies = async () => (await requestFonts('/families')).families;
+
+export const fetchFontReplacements = () => requestFonts('/replacements');
+
+export const saveFontReplacements = (revision, replacements) =>
+  requestFonts('/replacements', {
+    method: 'PUT',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({revision, replacements})
+  });
+
+export const regenerateFonts = () => requestFonts('/regenerate', {method: 'POST'});
+
+export const fetchFontsStatus = () => requestFonts('/status');

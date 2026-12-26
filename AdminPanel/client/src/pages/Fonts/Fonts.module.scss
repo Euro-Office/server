@@ -1,0 +1,151 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Euro-Office contributors
+ * SPDX-License-Identifier: AGPL-3.0-only
+ */
+
+.fonts {
+  // Room for the fixed button
+  padding-bottom: 60px;
+}
+
+.status,
+.notes {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+
+  &:not(:empty) {
+    margin-bottom: 24px;
+  }
+}
+
+.list {
+  list-style: none;
+  margin: 0 0 24px;
+  padding: 0;
+}
+
+.file {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding: 8px 0;
+  border-bottom: 1px solid #efefef;
+}
+
+.fileName {
+  flex: 1;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+
+.fileSize {
+  font-size: 14px;
+  color: #666666;
+  white-space: nowrap;
+}
+
+.empty {
+  margin: 0 0 24px;
+  font-size: 14px;
+  color: #666666;
+}
+
+.table {
+  width: 100%;
+  margin-bottom: 24px;
+  border-collapse: collapse;
+  font-size: 14px;
+
+  th,
+  td {
+    padding: 4px 16px 4px 0;
+    text-align: start;
+
+    &:last-child {
+      padding-right: 0;
+      text-align: end;
+    }
+  }
+
+  th {
+    font-weight: 600;
+  }
+}
+
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+}
+
+.addButton,
+.removeButton {
+  border: 1px solid #aaaaaa;
+  border-radius: 6px;
+  background: none;
+  color: #444444;
+  font-family: 'Open Sans', sans-serif;
+  font-weight: 600;
+  font-size: 14px;
+  cursor: pointer;
+
+  &:hover:not(:disabled) {
+    border-color: #888888;
+    color: #222222;
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+}
+
+.addButton {
+  height: 48px;
+  padding: 0 24px;
+}
+
+.removeButton {
+  height: 36px;
+  padding: 0 16px;
+}
+
+.linkButton {
+  display: block;
+  margin-top: 8px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: #0082c9;
+  font: inherit;
+  text-decoration: underline;
+  cursor: pointer;
+}
+
+@media (max-width: 767px) {
+  .fonts {
+    padding-bottom: 0;
+  }
+
+  .table {
+    thead {
+      display: none;
+    }
+
+    tr {
+      display: block;
+      padding: 12px 0;
+      border-bottom: 1px solid #efefef;
+    }
+
+    td {
+      display: block;
+      padding: 4px 0;
+
+      &:last-child {
+        text-align: start;
+      }
+    }
+  }
+}
