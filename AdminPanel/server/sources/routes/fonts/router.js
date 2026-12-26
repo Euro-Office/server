@@ -14,6 +14,8 @@ const {validateJWT} = require('../../middleware/auth');
 const operationContext = require('../../../../../Common/sources/operationContext');
 const tenantManager = require('../../../../../Common/sources/tenantManager');
 const cookieParser = require('cookie-parser');
+const automaticReplacements = require('./automatic');
+const fontReplacements = require('./replacements');
 
 const router = express.Router();
 router.use(cookieParser());
@@ -112,6 +114,21 @@ const requireSameOrigin = (req, res, next) => {
 function getCustomFontsDir() {
   return path.resolve(EO_ROOT, '..', 'Data', 'custom-fonts');
 }
+
+// The administrator's font replacements, next to custom-fonts, and the font lists that allfontsgen
+// generates for the editors and the converter.
+const REPLACEMENTS_FILE = path.resolve(EO_ROOT, '..', 'Data', 'font-replacements.txt');
+const ALLFONTS_FILES = [
+  path.resolve(EO_ROOT, 'sdkjs', 'common', 'AllFonts.js'),
+  path.resolve(EO_ROOT, 'server', 'FileConverter', 'bin', 'AllFonts.js')
+];
+
+// docbuilder tells which fonts the editors use for missing ones. It needs an empty document.
+const DOCBUILDER = path.resolve(config.get('FileConverter.converter.docbuilderPath'));
+const EMPTY_DOCUMENT = path.resolve(EO_ROOT, 'document-templates', 'new', 'en-US', 'new.docx');
+
+// The file or its directory is read-only, or only the file is mounted and cannot be replaced.
+const NOT_WRITABLE = new Set(['EACCES', 'EBUSY', 'EPERM', 'EROFS']);
 
 // Paths to the packaged helper scripts in the ds sudoers allowlist.
 const ALLFONTS_SCRIPT = '/usr/bin/documentserver-generate-allfonts.sh';
@@ -300,6 +317,77 @@ router.post('/regenerate', requireAuth, requireSameOrigin, (req, res) => {
  */
 router.get('/status', requireAuth, (req, res) => {
   res.json(regenStatus);
+});
+
+/**
+ * GET /admin/api/v1/fonts/families
+ * List the installed font families, and which of them the editors use by themselves for common
+ * fonts that are missing, without the list of the administrator. Both as of the last regeneration.
+ */
+router.get('/families', requireAuth, async (req, res) => {
+  try {
+    const families = fontReplacements.readAllFonts(ALLFONTS_FILES[0])?.families ?? [];
+    let automatic = [];
+    try {
+      const installed = new Set(families.map(fontReplacements.getKey));
+      const all = await automaticReplacements.read(DOCBUILDER, EMPTY_DOCUMENT, ALLFONTS_FILES[1]);
+      automatic = all.filter(({font}) => !installed.has(fontReplacements.getKey(font)));
+    } catch (err) {
+      // Only for information, the rest works without it
+      req.ctx.logger.warn('fonts automatic replacements are not known: %s', err.message);
+    }
+    res.json({families, automatic});
+  } catch (err) {
+    req.ctx.logger.error('fonts families error:', err);
+    res.status(500).json({error: 'Failed to list font families'});
+  }
+});
+
+/**
+ * GET /admin/api/v1/fonts/replacements
+ * List the font replacements with their status, and the revision to send with a change.
+ */
+router.get('/replacements', requireAuth, (req, res) => {
+  try {
+    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILES, getCustomFontsDir()));
+  } catch (err) {
+    req.ctx.logger.error('fonts replacements list error:', err);
+    res.status(500).json({error: 'Failed to list font replacements'});
+  }
+});
+
+/**
+ * PUT /admin/api/v1/fonts/replacements
+ * Save the whole list. It takes effect with the next POST /regenerate.
+ * Body: {revision, replacements: [{font, replacement}]}
+ *
+ * Returns the saved list like GET, or 409 if it was changed after the given revision. If the file
+ * cannot be written, the code of the error is "not-writable".
+ */
+router.put('/replacements', requireAuth, requireSameOrigin, express.json(), (req, res) => {
+  const ctx = req.ctx;
+  try {
+    const {revision, replacements} = req.body ?? {};
+    if (typeof revision !== 'string') {
+      return res.status(400).json({error: 'Missing revision'});
+    }
+    const {list, error} = fontReplacements.validate(replacements);
+    if (error) {
+      return res.status(400).json({error});
+    }
+    if (!fontReplacements.save(REPLACEMENTS_FILE, revision, list)) {
+      return res.status(409).json({error: 'The font replacements were changed in the meantime'});
+    }
+
+    ctx.logger.info('fonts replacements: saved %d', list.length);
+    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILES, getCustomFontsDir()));
+  } catch (err) {
+    ctx.logger.error('fonts replacements save error:', err);
+    if (NOT_WRITABLE.has(err.code)) {
+      return res.status(500).json({error: `The document server cannot change ${REPLACEMENTS_FILE}`, code: 'not-writable'});
+    }
+    res.status(500).json({error: 'Failed to save font replacements'});
+  }
 });
 
 /**
