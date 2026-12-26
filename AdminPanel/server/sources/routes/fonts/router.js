@@ -333,7 +333,7 @@ router.get('/families', requireAuth, (req, res) => {
  */
 router.get('/replacements', requireAuth, (req, res) => {
   try {
-    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILES));
+    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILES, getCustomFontsDir()));
   } catch (err) {
     req.ctx.logger.error('fonts replacements list error:', err);
     res.status(500).json({error: 'Failed to list font replacements'});
@@ -364,7 +364,7 @@ router.put('/replacements', requireAuth, requireSameOrigin, express.json(), (req
     }
 
     ctx.logger.info('fonts replacements: saved %d', list.length);
-    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILES));
+    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILES, getCustomFontsDir()));
   } catch (err) {
     ctx.logger.error('fonts replacements save error:', err);
     if (NOT_WRITABLE.has(err.code)) {
