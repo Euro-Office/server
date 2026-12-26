@@ -18,7 +18,11 @@ const mockSocketIo = {
 
     use() {}
 
-    on() {}
+    on(event, callback) {
+      if (event === 'connection') {
+        mockSocketIo.connect = callback;
+      }
+    }
 
     close() {
       return Promise.resolve();
@@ -58,6 +62,7 @@ jest.mock('../../DocService/sources/gc', () => ({
 const docsCoServer = require('../../DocService/sources/DocsCoServer');
 const constants = require('../../Common/sources/constants');
 const sqlBase = require('../../DocService/sources/databaseConnectors/baseConnector');
+const tenantManager = require('../../Common/sources/tenantManager');
 
 async function flushPromises() {
   await Promise.resolve();
@@ -79,6 +84,53 @@ describe('DocsCoServer startup contract', () => {
     await docsCoServer.close();
     jest.useRealTimers();
     jest.restoreAllMocks();
+  });
+
+  async function connectEditor(docId) {
+    jest.spyOn(tenantManager, 'getTenantLicense').mockResolvedValue([{}]);
+    docsCoServer.install({}, {}, jest.fn());
+    await jest.advanceTimersByTimeAsync(0);
+    const conn = {
+      docId,
+      user: {id: 'alice'},
+      handshake: {url: `/doc/${docId}/c/?transport=websocket`},
+      request: {headers: {host: 'localhost'}},
+      conn: {readyState: 'open'},
+      on: jest.fn(),
+      emit: jest.fn()
+    };
+    await mockSocketIo.connect(conn);
+    const [, message] = conn.on.mock.calls.find(([event]) => event === 'message');
+    return {conn, message};
+  }
+
+  test('stores the completed save index before releasing the lock', async () => {
+    const {message} = await connectEditor('save-order');
+    jest.spyOn(sqlBase, 'getChangesIndexPromise').mockResolvedValue([{change_id: 3}]);
+    const store = jest.spyOn(docsCoServer.editorData, 'setForceSave');
+    const unlock = jest.spyOn(docsCoServer.editorData, 'unlockSave');
+
+    await message({type: 'saveChanges', changes: '[]', endSaveChanges: true});
+
+    assert.equal(store.mock.calls[0][3], 4);
+    assert.ok(store.mock.invocationCallOrder[0] < unlock.mock.invocationCallOrder[0]);
+  });
+
+  test('refuses a stale editor when the index changes before lock acquisition', async () => {
+    const {conn, message} = await connectEditor('save-stale');
+    let index = 3;
+    jest.spyOn(docsCoServer.editorData, 'getForceSave').mockImplementation(async () => ({index}));
+    jest.spyOn(docsCoServer.editorData, 'lockSave').mockImplementation(async () => {
+      index = 4;
+      return true;
+    });
+    const unlock = jest.spyOn(docsCoServer.editorData, 'unlockSave');
+
+    await message({type: 'isSaveLock', syncChangesIndex: 3});
+
+    const reply = conn.emit.mock.calls.find(([, data]) => data.type === 'saveLock');
+    assert.equal(reply[1].saveLock, true);
+    assert.equal(unlock.mock.calls.length, 1);
   });
 
   test('calls the callback once and only enables listening after both stores recover', async () => {

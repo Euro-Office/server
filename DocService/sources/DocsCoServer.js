@@ -4034,11 +4034,11 @@ exports.install = function (server, app, callbackFunction) {
           userId
         );
       }
-      // Automatically remove the lock ourselves and send the index to save
-      yield* unSaveLock(ctx, conn, changesIndex, newChangesLastTime, puckerIndex);
-      //last save
+      // Store the new index before another editor can acquire the save lock.
       const changeInfo = getExternalChangeInfo(conn.user, newChangesLastTime, conn.lang);
       yield resetForceSaveAfterChanges(ctx, docId, newChangesLastTime, puckerIndex, utils.getBaseUrlByConnection(ctx, conn), changeInfo);
+      // Automatically remove the lock ourselves and send the index to save
+      yield* unSaveLock(ctx, conn, changesIndex, newChangesLastTime, puckerIndex);
     } else {
       let changesToSend = arrNewDocumentChanges;
       if (changesToSend.length > tenPubSubMaxChanges) {
@@ -4081,7 +4081,12 @@ exports.install = function (server, app, callbackFunction) {
     if (!conn.user) {
       return;
     }
-    let lockRes = true;
+    const lockRes = yield editorData.lockSave(ctx, conn.docId, conn.user.id, tenExpSaveLock);
+    ctx.logger.debug('isSaveLock lockRes: %s', lockRes);
+    if (!lockRes) {
+      sendData(ctx, conn, {type: 'saveLock', saveLock: true});
+      return;
+    }
     //check changesIndex for compatibility or 0 in case of first save
     if (data.syncChangesIndex) {
       const forceSave = yield editorData.getForceSave(ctx, conn.docId);
@@ -4090,14 +4095,14 @@ exports.install = function (server, app, callbackFunction) {
           conn.unsyncTime = new Date();
         }
         if (Date.now() - conn.unsyncTime.getTime() < tenExpSaveLock * 1000) {
-          lockRes = false;
+          yield editorData.unlockSave(ctx, conn.docId, conn.user.id);
           ctx.logger.debug(
             'isSaveLock editor unsynced since %j serverIndex:%s clientIndex:%s ',
             conn.unsyncTime,
             forceSave.index,
             data.syncChangesIndex
           );
-          sendData(ctx, conn, {type: 'saveLock', saveLock: !lockRes});
+          sendData(ctx, conn, {type: 'saveLock', saveLock: true});
           return;
         } else {
           ctx.logger.warn(
@@ -4111,11 +4116,8 @@ exports.install = function (server, app, callbackFunction) {
     }
     conn.unsyncTime = null;
 
-    lockRes = yield editorData.lockSave(ctx, conn.docId, conn.user.id, tenExpSaveLock);
-    ctx.logger.debug('isSaveLock lockRes: %s', lockRes);
-
     // We send only to the one who asked (you can not send to everyone)
-    sendData(ctx, conn, {type: 'saveLock', saveLock: !lockRes});
+    sendData(ctx, conn, {type: 'saveLock', saveLock: false});
   }
 
   // Removing lock from save
