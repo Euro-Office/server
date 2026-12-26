@@ -79,7 +79,9 @@ function Fonts() {
         {isRegenerating && <Note>The fonts are being regenerated. This can take a few minutes, and the services restart at the end.</Note>}
         {isWatched && status?.status === 'error' && <Note type='warning'>The regeneration failed: {status.error}</Note>}
         {isWatched && status?.status === 'done' && !hasNewFonts && (
-          <Note type='tip'>The fonts were regenerated. Users see the changes when they open a document again.</Note>
+          <Note type='tip' title='Done'>
+            The fonts were regenerated. Users see the changes when they open a document again.
+          </Note>
         )}
       </div>
 
