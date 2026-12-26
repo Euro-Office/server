@@ -152,6 +152,7 @@ describe('converter failure reports', () => {
     expect(events).toHaveLength(1);
     expect(tagsOf(events[0])).toMatchObject({'converter.formatTo': 'odt', 'converter.signal': 'SIGSEGV'});
     expect(events[0].tags['converter.retry']).toBeUndefined();
+    expect(events[0].tags['converter.recovered']).toBe('true');
   });
 
   test('both attempts failing are reported with their own target format', async () => {
@@ -161,6 +162,8 @@ describe('converter failure reports', () => {
       {fromOrigin: true, fromChanges: true, toFile: 'output.odt'}
     );
     expect(res.getCmd().getStatusInfo()).toBe(constants.CONVERT);
+    expect(events[0].tags['converter.recovered']).toBe('false');
+    expect(events[1].tags['converter.recovered']).toBeUndefined();
     expect(events.map(e => [e.tags['converter.formatTo'], e.tags['converter.retry']])).toEqual([
       ['odt', undefined],
       ['ooxml', 'ooxml']
