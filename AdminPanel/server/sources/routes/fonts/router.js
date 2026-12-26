@@ -14,6 +14,7 @@ const {validateJWT} = require('../../middleware/auth');
 const operationContext = require('../../../../../Common/sources/operationContext');
 const tenantManager = require('../../../../../Common/sources/tenantManager');
 const cookieParser = require('cookie-parser');
+const fontReplacements = require('./replacements');
 
 const router = express.Router();
 router.use(cookieParser());
@@ -112,6 +113,10 @@ const requireSameOrigin = (req, res, next) => {
 function getCustomFontsDir() {
   return path.resolve(EO_ROOT, '..', 'Data', 'custom-fonts');
 }
+
+// The administrator's font replacements, next to custom-fonts, and the font list that allfontsgen generates.
+const REPLACEMENTS_FILE = path.resolve(EO_ROOT, '..', 'Data', 'font-replacements.txt');
+const ALLFONTS_FILE = path.resolve(EO_ROOT, 'sdkjs', 'common', 'AllFonts.js');
 
 // Paths to the packaged helper scripts in the ds sudoers allowlist.
 const ALLFONTS_SCRIPT = '/usr/bin/documentserver-generate-allfonts.sh';
@@ -300,6 +305,62 @@ router.post('/regenerate', requireAuth, requireSameOrigin, (req, res) => {
  */
 router.get('/status', requireAuth, (req, res) => {
   res.json(regenStatus);
+});
+
+/**
+ * GET /admin/api/v1/fonts/families
+ * List the installed font families, as of the last regeneration.
+ */
+router.get('/families', requireAuth, (req, res) => {
+  try {
+    res.json({families: fontReplacements.readGenerated(ALLFONTS_FILE)?.families ?? []});
+  } catch (err) {
+    req.ctx.logger.error('fonts families error:', err);
+    res.status(500).json({error: 'Failed to list font families'});
+  }
+});
+
+/**
+ * GET /admin/api/v1/fonts/replacements
+ * List the font replacements with their status, and the revision to send with a change.
+ */
+router.get('/replacements', requireAuth, (req, res) => {
+  try {
+    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILE));
+  } catch (err) {
+    req.ctx.logger.error('fonts replacements list error:', err);
+    res.status(500).json({error: 'Failed to list font replacements'});
+  }
+});
+
+/**
+ * PUT /admin/api/v1/fonts/replacements
+ * Save the whole list. It takes effect with the next POST /regenerate.
+ * Body: {revision, replacements: [{font, replacement}]}
+ *
+ * Returns the saved list like GET, or 409 if it was changed after the given revision.
+ */
+router.put('/replacements', requireAuth, requireSameOrigin, express.json(), (req, res) => {
+  const ctx = req.ctx;
+  try {
+    const {revision, replacements} = req.body ?? {};
+    if (typeof revision !== 'string') {
+      return res.status(400).json({error: 'Missing revision'});
+    }
+    const {list, error} = fontReplacements.validate(replacements);
+    if (error) {
+      return res.status(400).json({error});
+    }
+    if (!fontReplacements.save(REPLACEMENTS_FILE, revision, list)) {
+      return res.status(409).json({error: 'The font replacements were changed in the meantime'});
+    }
+
+    ctx.logger.info('fonts replacements: saved %d', list.length);
+    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILE));
+  } catch (err) {
+    ctx.logger.error('fonts replacements save error:', err);
+    res.status(500).json({error: 'Failed to save font replacements'});
+  }
 });
 
 /**
