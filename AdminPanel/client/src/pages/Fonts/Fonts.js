@@ -86,7 +86,7 @@ function Fonts() {
       </div>
 
       <CustomFonts hasNewFonts={hasNewFonts} isRegenerating={isRegenerating} onChange={handleFontsChange} />
-      <FontReplacements isRegenerating={isRegenerating} />
+      <FontReplacements hasNewFonts={hasNewFonts} isRegenerating={isRegenerating} />
 
       <FixedSaveButton onClick={handleRegenerate} disabled={!status || isRegenerating} disableResult={true}>
         {isRegenerating ? 'Regenerating…' : 'Regenerate'}

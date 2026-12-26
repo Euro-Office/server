@@ -40,7 +40,7 @@ const startEdit = ({revision, replacements}) => ({
   rows: replacements.map(({font, replacement}) => newRow(font, replacement))
 });
 
-function FontReplacements({isRegenerating}) {
+function FontReplacements({hasNewFonts, isRegenerating}) {
   // The list on the server with the status of each line, null until loaded
   const [saved, setSaved] = useState(null);
   const [edit, setEdit] = useState(null);
@@ -61,10 +61,10 @@ function FontReplacements({isRegenerating}) {
     }
   }, []);
 
-  // Also after a regeneration, which changes the status of the lines
+  // Also after an upload and after a regeneration, which change the status of the lines
   useEffect(() => {
     if (!isRegenerating) load(false);
-  }, [isRegenerating, load]);
+  }, [hasNewFonts, isRegenerating, load]);
 
   const setRows = change => setEdit(prev => ({...prev, rows: change(prev.rows)}));
   const setRow = (id, change) => setRows(rows => rows.map(row => (row.id === id ? {...row, ...change} : row)));
