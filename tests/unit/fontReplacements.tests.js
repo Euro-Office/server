@@ -9,10 +9,15 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
+const vm = require('vm');
 const {afterAll, beforeAll, beforeEach, describe, expect, jest, test} = require('@jest/globals');
 const config = require('../../Common/node_modules/config');
 const express = require('../../AdminPanel/server/node_modules/express');
 const jwt = require('../../AdminPanel/server/node_modules/jsonwebtoken');
+
+// docbuilder is not there in unit tests
+const mockExecFile = jest.fn();
+jest.mock('child_process', () => ({...jest.requireActual('child_process'), execFile: (...args) => mockExecFile(...args)}));
 
 const {parse, update, validate} = require('../../AdminPanel/server/sources/routes/fonts/replacements');
 
@@ -20,6 +25,7 @@ const root = fs.mkdtempSync(path.join(os.tmpdir(), 'font-replacements-'));
 const LIST = path.join(root, 'Data', 'font-replacements.txt');
 const FONTS = path.join(root, 'Data', 'custom-fonts');
 const EDITORS = path.join(root, 'documentserver', 'sdkjs', 'common', 'AllFonts.js');
+const EMPTY_DOCUMENT = path.join(root, 'documentserver', 'document-templates', 'new', 'en-US', 'new.docx');
 const CONVERTER = path.join(root, 'documentserver', 'server', 'FileConverter', 'bin', 'AllFonts.js');
 
 // Same layout as the files written by allfontsgen
@@ -29,6 +35,32 @@ function writeAllFonts(families, applied = [], files = [EDITORS, CONVERTER]) {
   const replacements = applied.length ? `\n${array('__fonts_replacements', applied)}` : '';
   const text = `\uFEFFwindow["__all_fonts_js_version__"] = 2;\n\n${array('__fonts_files', ['000'])}\n${array('__fonts_infos', infos)}\n${array('__fonts_ranges', [0])}\n${replacements}`;
   files.forEach(file => fs.writeFileSync(file, text));
+}
+
+/**
+ * Runs a script like docbuilder does.
+ * @param {string} file - path of the script
+ * @param {Object<string, string>} chosen - the font that the editors choose for a missing one
+ */
+function runBuilder(file, chosen) {
+  let list = ['the list of the administrator'];
+  let text = '';
+  let current;
+  const Api = {GetDocument: () => ({GetElement: () => ({AddText: added => (text += added)})})};
+  const builder = {
+    SetTmpFolder: dir => expect(fs.statSync(dir).isDirectory()).toBe(true),
+    OpenFile: input => expect(fs.readFileSync(input, 'utf8')).toBe('an empty document'),
+    SaveFile: (format, output) => fs.writeFileSync(output, `\uFEFF${text}\r\n`),
+    CloseFile: () => {}
+  };
+  const choose = font => (list.length ? 'from the list' : (chosen[font] ?? 'Open Sans'));
+  const AscFonts = {g_fontApplication: {InitReplacements: replacements => (list = replacements), GetFontInfoName: choose}};
+  const g_oTextMeasurer = {
+    SetFont: ({FontFamily}) => (current = choose(FontFamily.Name)),
+    CheckUnicodeInCurrentFont: letter => letter === 97 && current !== 'KacstQurn',
+    GetFontBySymbol: () => ({Font: {GetFamilyName: () => 'DejaVu Sans'}})
+  };
+  vm.runInNewContext(fs.readFileSync(file, 'utf8'), {Api, AscCommon: {g_oTextMeasurer}, AscFonts, builder});
 }
 
 describe('font replacement list', () => {
@@ -110,7 +142,8 @@ describe('font replacement routes', () => {
   let token;
 
   beforeAll(async () => {
-    [EDITORS, CONVERTER].forEach(file => fs.mkdirSync(path.dirname(file), {recursive: true}));
+    [EDITORS, CONVERTER, EMPTY_DOCUMENT].forEach(file => fs.mkdirSync(path.dirname(file), {recursive: true}));
+    fs.writeFileSync(EMPTY_DOCUMENT, 'an empty document');
     fs.mkdirSync(path.dirname(LIST));
     process.env.EO_ROOT = path.join(root, 'documentserver');
     const app = express();
@@ -128,6 +161,7 @@ describe('font replacement routes', () => {
 
   beforeEach(() => {
     [LIST, FONTS, EDITORS, CONVERTER].forEach(file => fs.rmSync(file, {force: true, recursive: true}));
+    mockExecFile.mockImplementation((file, args, options, callback) => callback(new Error('not installed')));
   });
 
   async function call(method, route, body, headers = {authorization: `Bearer ${token}`}) {
@@ -151,9 +185,67 @@ describe('font replacement routes', () => {
   });
 
   test('list the installed families', async () => {
-    expect(await call('GET', 'families')).toEqual({status: 200, body: {families: []}});
+    expect(await call('GET', 'families')).toEqual({status: 200, body: {families: [], automatic: []}});
     writeAllFonts(['Carlito', 'A"];\\B']);
-    expect(await call('GET', 'families')).toEqual({status: 200, body: {families: ['Carlito', 'A"];\\B']}});
+    expect(await call('GET', 'families')).toEqual({status: 200, body: {families: ['Carlito', 'A"];\\B'], automatic: []}});
+  });
+
+  test('list what the editors use by themselves for common fonts that are missing', async () => {
+    const chosen = {Arial: 'Liberation Sans', Cambria: 'Caladea', Rockwell: 'KacstQurn'};
+    let dir;
+    mockExecFile.mockImplementation((file, args, options, callback) => {
+      dir = path.dirname(args.at(-1));
+      runBuilder(args.at(-1), chosen);
+      callback(null, '');
+    });
+    const automatic = async () => {
+      const {status, body} = await call('GET', 'families');
+      expect(status).toBe(200);
+      return Object.fromEntries(body.automatic.map(({font, replacement}) => [font, replacement]));
+    };
+    const setTime = seconds => fs.utimesSync(CONVERTER, seconds, seconds);
+
+    fs.writeFileSync(LIST, 'Arial = Caladea\n');
+    writeAllFonts(['Caladea', 'Liberation Sans', 'ARIAL-NARROW']);
+    setTime(1000);
+    process.env.DB_PWD = 'db-password';
+    try {
+      const [first, second] = await Promise.all([automatic(), automatic()]);
+      // KacstQurn has no Latin letters, so the text is shown with another font
+      expect(first).toMatchObject({Arial: 'Liberation Sans', Cambria: 'Caladea', Georgia: 'Open Sans', Rockwell: 'DejaVu Sans'});
+      expect(first).not.toHaveProperty('Arial Narrow');
+      expect(second).toEqual(first);
+    } finally {
+      delete process.env.DB_PWD;
+    }
+    expect(mockExecFile).toHaveBeenCalledTimes(1);
+    const [program, , {cwd, env}] = mockExecFile.mock.calls[0];
+    expect(path.isAbsolute(program)).toBe(true);
+    expect(cwd).toBe(path.dirname(program));
+    expect(env).toMatchObject({LD_LIBRARY_PATH: cwd, PATH: process.env.PATH});
+    expect(env).not.toHaveProperty('DB_PWD');
+    expect(fs.existsSync(dir)).toBe(false);
+
+    // a regeneration can change them
+    chosen.Georgia = 'Gelasio';
+    expect((await automatic()).Georgia).toBe('Open Sans');
+    setTime(2000);
+    expect((await automatic()).Georgia).toBe('Gelasio');
+    expect(mockExecFile).toHaveBeenCalledTimes(2);
+  });
+
+  test('list the installed families when docbuilder fails, and ask it again the next time', async () => {
+    writeAllFonts(['Carlito']);
+    let dir;
+    mockExecFile.mockImplementation((file, args, options, callback) => {
+      dir = path.dirname(args.at(-1));
+      callback(new Error('timeout'));
+    });
+    for (const times of [1, 2]) {
+      expect(await call('GET', 'families')).toEqual({status: 200, body: {families: ['Carlito'], automatic: []}});
+      expect(mockExecFile).toHaveBeenCalledTimes(times);
+      expect(fs.existsSync(dir)).toBe(false);
+    }
   });
 
   test('show the status of each line', async () => {
