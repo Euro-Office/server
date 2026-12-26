@@ -131,11 +131,12 @@ function readAllFonts(file) {
  * can fail before the one of the converter, so a replacement is only active if both have it.
  * @param {Array<{font: string, replacement: string}>} list
  * @param {Array<{families: string[], pairs: Array<[string, string]>}|null>} generated - for the editors and the converter
+ * @param {boolean} hasNewFonts - custom fonts were changed after the regeneration, so a font that is not known may be one of them
  * @returns {{needsRegeneration: boolean, replacements: Array<{font: string, replacement: string, status: string}>}}
  *   status: "active", "pending" (not applied yet), "replacement-missing", or a reason why the line
  *   has no effect: "font-installed" or "not-supported"
  */
-function addStatus(list, generated) {
+function addStatus(list, generated, hasNewFonts) {
   const isKnown = generated.every(Boolean);
   const installed = new Set(isKnown ? generated[0].families.map(getKey) : []);
   const applied = generated.map(file => new Map(file?.pairs.map(pair => pair.map(getKey))));
@@ -144,7 +145,7 @@ function addStatus(list, generated) {
     if (!isKnown) return 'pending';
     if (applied.every(pairs => pairs.get(getKey(font)) === getKey(replacement))) return 'active';
     if (installed.has(getKey(font))) return 'font-installed';
-    return installed.has(getKey(replacement)) ? 'pending' : 'replacement-missing';
+    return hasNewFonts || installed.has(getKey(replacement)) ? 'pending' : 'replacement-missing';
   };
   const replacements = list.map(item => ({...item, status: getStatus(item)}));
 
@@ -158,16 +159,29 @@ function addStatus(list, generated) {
   };
 }
 
+/**
+ * Whether fonts were added, replaced or deleted since allfontsgen looked at them. The time of the
+ * directory tells, also for a font that was copied there with its old time.
+ * @param {string} fontsDir
+ * @param {string} allFontsFile
+ * @returns {boolean}
+ */
+function isChangedSince(fontsDir, allFontsFile) {
+  const [fonts, allFonts] = [fontsDir, allFontsFile].map(file => fs.statSync(file, {throwIfNoEntry: false}));
+  return Boolean(fonts && allFonts) && fonts.mtimeMs > allFonts.mtimeMs;
+}
+
 const getRevision = text => crypto.createHash('sha256').update(text).digest('hex');
 
 /**
  * @param {string} file - path of font-replacements.txt
  * @param {string[]} allFontsFiles - paths of AllFonts.js for the editors and the converter
+ * @param {string} fontsDir - directory of the custom fonts, may be missing
  * @returns {{revision: string, needsRegeneration: boolean, replacements: Array<{font: string, replacement: string, status: string}>}}
  */
-function read(file, allFontsFiles) {
+function read(file, allFontsFiles, fontsDir) {
   const text = readIfExists(file);
-  return {revision: getRevision(text), ...addStatus(parse(text), allFontsFiles.map(readAllFonts))};
+  return {revision: getRevision(text), ...addStatus(parse(text), allFontsFiles.map(readAllFonts), isChangedSince(fontsDir, allFontsFiles[0]))};
 }
 
 /**

@@ -18,6 +18,7 @@ const {parse, update, validate} = require('../../AdminPanel/server/sources/route
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'font-replacements-'));
 const LIST = path.join(root, 'Data', 'font-replacements.txt');
+const FONTS = path.join(root, 'Data', 'custom-fonts');
 const EDITORS = path.join(root, 'documentserver', 'sdkjs', 'common', 'AllFonts.js');
 const CONVERTER = path.join(root, 'documentserver', 'server', 'FileConverter', 'bin', 'AllFonts.js');
 
@@ -126,7 +127,7 @@ describe('font replacement routes', () => {
   });
 
   beforeEach(() => {
-    [LIST, EDITORS, CONVERTER].forEach(file => fs.rmSync(file, {force: true}));
+    [LIST, FONTS, EDITORS, CONVERTER].forEach(file => fs.rmSync(file, {force: true, recursive: true}));
   });
 
   async function call(method, route, body, headers = {authorization: `Bearer ${token}`}) {
@@ -165,6 +166,25 @@ describe('font replacement routes', () => {
 
     writeAllFonts(['Carlito', 'EB Garamond', 'Liberation Mono'], [['Garamond', 'EB Garamond']]);
     expect(await statuses()).toEqual(['active', 'pending', 'replacement-missing', 'font-installed', 'not-supported']);
+  });
+
+  test('do not call a font missing that was uploaded after the last regeneration', async () => {
+    const state = async () => {
+      const {needsRegeneration, replacements} = (await call('GET', 'replacements')).body;
+      return [needsRegeneration, ...replacements.map(item => item.status)];
+    };
+    const setTime = (file, seconds) => fs.utimesSync(file, seconds, seconds);
+    fs.writeFileSync(LIST, 'Garamond = EB Garamond\nConsolas = Cousine\n');
+    fs.mkdirSync(FONTS);
+    writeAllFonts(['Cousine'], [['Consolas', 'Cousine']]);
+    setTime(FONTS, 1000);
+    setTime(EDITORS, 2000);
+    expect(await state()).toEqual([false, 'replacement-missing', 'active']);
+    setTime(FONTS, 3000);
+    expect(await state()).toEqual([true, 'pending', 'active']);
+    // a regeneration that did not find the font
+    setTime(EDITORS, 4000);
+    expect(await state()).toEqual([false, 'replacement-missing', 'active']);
   });
 
   test('tell when a regeneration is needed', async () => {
