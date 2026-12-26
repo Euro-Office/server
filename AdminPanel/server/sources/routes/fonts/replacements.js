@@ -206,4 +206,4 @@ function save(file, revision, list) {
   return true;
 }
 
-module.exports = {parse, read, readAllFonts, save, update, validate};
+module.exports = {getKey, parse, read, readAllFonts, save, update, validate};

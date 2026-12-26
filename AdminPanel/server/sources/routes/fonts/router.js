@@ -14,6 +14,7 @@ const {validateJWT} = require('../../middleware/auth');
 const operationContext = require('../../../../../Common/sources/operationContext');
 const tenantManager = require('../../../../../Common/sources/tenantManager');
 const cookieParser = require('cookie-parser');
+const automaticReplacements = require('./automatic');
 const fontReplacements = require('./replacements');
 
 const router = express.Router();
@@ -121,6 +122,10 @@ const ALLFONTS_FILES = [
   path.resolve(EO_ROOT, 'sdkjs', 'common', 'AllFonts.js'),
   path.resolve(EO_ROOT, 'server', 'FileConverter', 'bin', 'AllFonts.js')
 ];
+
+// docbuilder tells which fonts the editors use for missing ones. It needs an empty document.
+const DOCBUILDER = path.resolve(config.get('FileConverter.converter.docbuilderPath'));
+const EMPTY_DOCUMENT = path.resolve(EO_ROOT, 'document-templates', 'new', 'en-US', 'new.docx');
 
 // The file or its directory is read-only, or only the file is mounted and cannot be replaced.
 const NOT_WRITABLE = new Set(['EACCES', 'EBUSY', 'EPERM', 'EROFS']);
@@ -316,11 +321,22 @@ router.get('/status', requireAuth, (req, res) => {
 
 /**
  * GET /admin/api/v1/fonts/families
- * List the installed font families, as of the last regeneration.
+ * List the installed font families, and which of them the editors use by themselves for common
+ * fonts that are missing, without the list of the administrator. Both as of the last regeneration.
  */
-router.get('/families', requireAuth, (req, res) => {
+router.get('/families', requireAuth, async (req, res) => {
   try {
-    res.json({families: fontReplacements.readAllFonts(ALLFONTS_FILES[0])?.families ?? []});
+    const families = fontReplacements.readAllFonts(ALLFONTS_FILES[0])?.families ?? [];
+    let automatic = [];
+    try {
+      const installed = new Set(families.map(fontReplacements.getKey));
+      const all = await automaticReplacements.read(DOCBUILDER, EMPTY_DOCUMENT, ALLFONTS_FILES[1]);
+      automatic = all.filter(({font}) => !installed.has(fontReplacements.getKey(font)));
+    } catch (err) {
+      // Only for information, the rest works without it
+      req.ctx.logger.warn('fonts automatic replacements are not known: %s', err.message);
+    }
+    res.json({families, automatic});
   } catch (err) {
     req.ctx.logger.error('fonts families error:', err);
     res.status(500).json({error: 'Failed to list font families'});
