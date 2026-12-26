@@ -1065,7 +1065,7 @@ function getProcessError(childRes, isTimeout) {
 /**
  * Logs the result of one x2t or docbuilder run. Major failures are logged as errors with a REPORT context for error reporters.
  */
-function logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, isRetry) {
+function logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, isRetry, recovered) {
   const error = getProcessError(childRes, isTimeout);
   const {status, signal, code} = childRes;
   if (constants.NO_ERROR === error || -1 !== exitCodesMinorError.indexOf(error)) {
@@ -1087,7 +1087,8 @@ function logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, 
       'converter.spawnError': spawnError,
       'converter.formatFrom': formatChecker.getStringFromFormat(formatFrom),
       'converter.formatTo': formatChecker.getStringFromFormat(dataConvert.formatTo),
-      'converter.retry': isRetry ? 'ooxml' : null
+      'converter.retry': isRetry ? 'ooxml' : null,
+      'converter.recovered': recovered
     },
     fingerprint: [`binary:${binary}`, `exitCode:${status}`, `signal:${signal}`, `error:${error}`, `spawnError:${spawnError}`]
   });
@@ -1336,7 +1337,6 @@ function* ExecuteTask(ctx, task) {
   let isTimeout = false;
   if (constants.NO_ERROR === error) {
     ({childRes, isTimeout} = yield* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, getTaskTime, task, isInJwtToken));
-    logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, false);
     const canRollback =
       childRes &&
       0 !== childRes.status &&
@@ -1351,12 +1351,18 @@ function* ExecuteTask(ctx, task) {
         'rollback to save changes to ooxml. See assemblyFormatAsOrigin param. formatTo=%s',
         formatChecker.getStringFromFormat(dataConvert.formatTo)
       );
+      const firstResult = childRes;
+      const firstFormat = {fileFrom: dataConvert.fileFrom, formatTo: dataConvert.formatTo};
       const extOld = path.extname(dataConvert.fileTo);
       const extNew = '.' + formatChecker.getStringFromFormat(constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML);
       dataConvert.formatTo = constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML;
       dataConvert.fileTo = dataConvert.fileTo.slice(0, -extOld.length) + extNew;
       ({childRes, isTimeout} = yield* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, getTaskTime, task, isInJwtToken));
+      const recovered = getProcessError(childRes, isTimeout) === constants.NO_ERROR;
+      logProcessResult(ctx, firstResult, false, builderParams, firstFormat, false, recovered);
       logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, true);
+    } else {
+      logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, false);
     }
     if (clientStatsD) {
       clientStatsD.timing('conv.spawnSync', new Date() - curDate);
