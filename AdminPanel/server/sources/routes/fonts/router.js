@@ -114,9 +114,16 @@ function getCustomFontsDir() {
   return path.resolve(EO_ROOT, '..', 'Data', 'custom-fonts');
 }
 
-// The administrator's font replacements, next to custom-fonts, and the font list that allfontsgen generates.
+// The administrator's font replacements, next to custom-fonts, and the font lists that allfontsgen
+// generates for the editors and the converter.
 const REPLACEMENTS_FILE = path.resolve(EO_ROOT, '..', 'Data', 'font-replacements.txt');
-const ALLFONTS_FILE = path.resolve(EO_ROOT, 'sdkjs', 'common', 'AllFonts.js');
+const ALLFONTS_FILES = [
+  path.resolve(EO_ROOT, 'sdkjs', 'common', 'AllFonts.js'),
+  path.resolve(EO_ROOT, 'server', 'FileConverter', 'bin', 'AllFonts.js')
+];
+
+// The file or its directory is read-only, or only the file is mounted and cannot be replaced.
+const NOT_WRITABLE = new Set(['EACCES', 'EBUSY', 'EPERM', 'EROFS']);
 
 // Paths to the packaged helper scripts in the ds sudoers allowlist.
 const ALLFONTS_SCRIPT = '/usr/bin/documentserver-generate-allfonts.sh';
@@ -313,7 +320,7 @@ router.get('/status', requireAuth, (req, res) => {
  */
 router.get('/families', requireAuth, (req, res) => {
   try {
-    res.json({families: fontReplacements.readGenerated(ALLFONTS_FILE)?.families ?? []});
+    res.json({families: fontReplacements.readAllFonts(ALLFONTS_FILES[0])?.families ?? []});
   } catch (err) {
     req.ctx.logger.error('fonts families error:', err);
     res.status(500).json({error: 'Failed to list font families'});
@@ -326,7 +333,7 @@ router.get('/families', requireAuth, (req, res) => {
  */
 router.get('/replacements', requireAuth, (req, res) => {
   try {
-    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILE));
+    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILES));
   } catch (err) {
     req.ctx.logger.error('fonts replacements list error:', err);
     res.status(500).json({error: 'Failed to list font replacements'});
@@ -338,7 +345,8 @@ router.get('/replacements', requireAuth, (req, res) => {
  * Save the whole list. It takes effect with the next POST /regenerate.
  * Body: {revision, replacements: [{font, replacement}]}
  *
- * Returns the saved list like GET, or 409 if it was changed after the given revision.
+ * Returns the saved list like GET, or 409 if it was changed after the given revision. If the file
+ * cannot be written, the code of the error is "not-writable".
  */
 router.put('/replacements', requireAuth, requireSameOrigin, express.json(), (req, res) => {
   const ctx = req.ctx;
@@ -356,9 +364,12 @@ router.put('/replacements', requireAuth, requireSameOrigin, express.json(), (req
     }
 
     ctx.logger.info('fonts replacements: saved %d', list.length);
-    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILE));
+    res.json(fontReplacements.read(REPLACEMENTS_FILE, ALLFONTS_FILES));
   } catch (err) {
     ctx.logger.error('fonts replacements save error:', err);
+    if (NOT_WRITABLE.has(err.code)) {
+      return res.status(500).json({error: `The document server cannot change ${REPLACEMENTS_FILE}`, code: 'not-writable'});
+    }
     res.status(500).json({error: 'Failed to save font replacements'});
   }
 });

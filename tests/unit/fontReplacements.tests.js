@@ -9,7 +9,7 @@ const fs = require('fs');
 const http = require('http');
 const os = require('os');
 const path = require('path');
-const {afterAll, beforeAll, beforeEach, describe, expect, test} = require('@jest/globals');
+const {afterAll, beforeAll, beforeEach, describe, expect, jest, test} = require('@jest/globals');
 const config = require('../../Common/node_modules/config');
 const express = require('../../AdminPanel/server/node_modules/express');
 const jwt = require('../../AdminPanel/server/node_modules/jsonwebtoken');
@@ -18,17 +18,16 @@ const {parse, update, validate} = require('../../AdminPanel/server/sources/route
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), 'font-replacements-'));
 const LIST = path.join(root, 'Data', 'font-replacements.txt');
-const ALLFONTS = path.join(root, 'documentserver', 'sdkjs', 'common', 'AllFonts.js');
+const EDITORS = path.join(root, 'documentserver', 'sdkjs', 'common', 'AllFonts.js');
+const CONVERTER = path.join(root, 'documentserver', 'server', 'FileConverter', 'bin', 'AllFonts.js');
 
-// Same layout as the file written by allfontsgen
-function writeAllFonts(families, applied = []) {
+// Same layout as the files written by allfontsgen
+function writeAllFonts(families, applied = [], files = [EDITORS, CONVERTER]) {
   const array = (key, items) => `window["${key}"] = [\n${items.map(item => JSON.stringify(item)).join(',\n')}\n];\n`;
   const infos = families.map(name => [name, 0, 0, -1, -1, -1, -1, -1, -1]);
   const replacements = applied.length ? `\n${array('__fonts_replacements', applied)}` : '';
-  fs.writeFileSync(
-    ALLFONTS,
-    `\uFEFFwindow["__all_fonts_js_version__"] = 2;\n\n${array('__fonts_files', ['000'])}\n${array('__fonts_infos', infos)}\n${array('__fonts_ranges', [0])}\n${replacements}`
-  );
+  const text = `\uFEFFwindow["__all_fonts_js_version__"] = 2;\n\n${array('__fonts_files', ['000'])}\n${array('__fonts_infos', infos)}\n${array('__fonts_ranges', [0])}\n${replacements}`;
+  files.forEach(file => fs.writeFileSync(file, text));
 }
 
 describe('font replacement list', () => {
@@ -36,7 +35,7 @@ describe('font replacement list', () => {
     const text = [
       '# comment = ignored\r',
       '\r',
-      '  Garamond\t=  EB Garamond  \r',
+      '  Garamond\u00A0\t=  EB Garamond \u00A0\r',
       'no separator',
       '= no name',
       'No replacement =',
@@ -51,6 +50,19 @@ describe('font replacement list', () => {
       {font: 'consolas', replacement: 'Liberation Mono'}
     ]);
     expect(parse('')).toEqual([]);
+  });
+
+  // The same names are in the tests of core (DesktopEditor/fontengine/test/test.cpp) and sdkjs
+  // (tests/common/fonts/font-replacements.js): all three must agree on what the same font is.
+  test('compares names like core and sdkjs', () => {
+    const isSame = (name1, name2) => parse(`${name1} = A\n${name2} = B`).length === 1;
+    expect(isSame('Garamond', 'GARAMOND')).toBe(true);
+    expect(isSame('Times New Roman', 'TimesNewRoman')).toBe(true);
+    expect(isSame('Century Gothic', 'Century-Gothic')).toBe(true);
+    expect(isSame('Arial Narrow', 'Arial,Narrow')).toBe(true);
+    expect(isSame('Arial', 'Arial Narrow')).toBe(false);
+    expect(isSame('Arial Narrow', 'Arial_Narrow')).toBe(false);
+    expect(isSame('Ærø', 'ærø')).toBe(false);
   });
 
   test('keeps comments and the place of the lines when it is updated', () => {
@@ -79,6 +91,7 @@ describe('font replacement list', () => {
       [item('Garamond', 1)],
       [item(' ', 'Arial')],
       [item('Garamond', '')],
+      [item('-', 'Arial')],
       [item('Garamond', 'Arial\nTahoma = Arial')],
       [item('Gara\0mond', 'Arial')],
       [item('#Garamond', 'Arial')],
@@ -96,7 +109,7 @@ describe('font replacement routes', () => {
   let token;
 
   beforeAll(async () => {
-    fs.mkdirSync(path.dirname(ALLFONTS), {recursive: true});
+    [EDITORS, CONVERTER].forEach(file => fs.mkdirSync(path.dirname(file), {recursive: true}));
     fs.mkdirSync(path.dirname(LIST));
     process.env.EO_ROOT = path.join(root, 'documentserver');
     const app = express();
@@ -113,8 +126,7 @@ describe('font replacement routes', () => {
   });
 
   beforeEach(() => {
-    fs.rmSync(LIST, {force: true});
-    fs.rmSync(ALLFONTS, {force: true});
+    [LIST, EDITORS, CONVERTER].forEach(file => fs.rmSync(file, {force: true}));
   });
 
   async function call(method, route, body, headers = {authorization: `Bearer ${token}`}) {
@@ -165,6 +177,53 @@ describe('font replacement routes', () => {
     expect(await needed('Garamond = EB Garamond\nGeorgia = Gelasio\n')).toBe(true);
     expect(await needed('Garamond = Intos CF\n')).toBe(true);
     expect(await needed('')).toBe(true);
+  });
+
+  test('only show a line as active when the editors and the converter have it', async () => {
+    const state = async () => {
+      const {needsRegeneration, replacements} = (await call('GET', 'replacements')).body;
+      return [needsRegeneration, ...replacements.map(item => item.status)];
+    };
+    const families = ['Cousine', 'Liberation Mono'];
+    fs.writeFileSync(LIST, 'Consolas = Cousine\n');
+    writeAllFonts(families, [['Consolas', 'Cousine']], [EDITORS]);
+    expect(await state()).toEqual([true, 'pending']);
+    writeAllFonts(families, [['Consolas', 'Liberation Mono']], [CONVERTER]);
+    expect(await state()).toEqual([true, 'pending']);
+    writeAllFonts(families, [['Consolas', 'Cousine']], [CONVERTER]);
+    expect(await state()).toEqual([false, 'active']);
+
+    // removed from the list, but the converter still has it
+    fs.writeFileSync(LIST, '');
+    writeAllFonts(families, [], [EDITORS]);
+    expect(await state()).toEqual([true]);
+  });
+
+  test('do not take an incomplete AllFonts.js for one without fonts', async () => {
+    fs.writeFileSync(LIST, 'Consolas = Cousine\n');
+    writeAllFonts(['Cousine'], [['Consolas', 'Cousine']]);
+    fs.writeFileSync(EDITORS, fs.readFileSync(EDITORS, 'utf8').slice(0, 120));
+    const {body} = await call('GET', 'replacements');
+    expect(body.replacements).toEqual([{font: 'Consolas', replacement: 'Cousine', status: 'pending'}]);
+    expect(body.needsRegeneration).toBe(true);
+  });
+
+  test('tell when the file cannot be written', async () => {
+    fs.writeFileSync(LIST, 'Consolas = Cousine\n');
+    const {revision} = (await call('GET', 'replacements')).body;
+    // what happens when only the file is mounted into a container
+    const rename = jest.spyOn(fs, 'renameSync').mockImplementation(() => {
+      throw Object.assign(new Error('resource busy or locked'), {code: 'EBUSY'});
+    });
+    try {
+      const {status, body} = await call('PUT', 'replacements', {revision, replacements: []});
+      expect(status).toBe(500);
+      expect(body).toEqual({error: expect.stringContaining('font-replacements.txt'), code: 'not-writable'});
+    } finally {
+      rename.mockRestore();
+    }
+    expect(fs.readdirSync(path.dirname(LIST))).toEqual(['font-replacements.txt']);
+    expect(fs.readFileSync(LIST, 'utf8')).toBe('Consolas = Cousine\n');
   });
 
   test('save the list and refuse an outdated revision', async () => {

@@ -8,26 +8,25 @@
  * Font replacements chosen by the administrator, one "Garamond = EB Garamond" per line in
  * Data/font-replacements.txt. allfontsgen reads the file and writes the pairs that apply to
  * AllFonts.js, where the editors and the conversion to PDF look them up.
- * parse() and isSameFont() follow DesktopEditor/fontengine/FontReplacements.h in core.
+ * parse() and getKey() follow DesktopEditor/fontengine/FontReplacements.h in core.
  */
 
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
-// The editors map these fonts to the glyphs of a certain font and ignore replacements for them.
-const SYMBOL_FONTS = ['Symbol', 'Wingdings'];
-
 /**
- * Compare font names like the font search: case (Latin), spaces, dashes and commas are ignored.
- * @param {string} a
- * @param {string} b
- * @returns {boolean}
+ * Two names are the same font if they have the same key: case (A-Z), spaces, dashes and commas
+ * are ignored, like in core and sdkjs.
+ * @param {string} name
+ * @returns {string}
  */
-function isSameFont(a, b) {
-  const normalize = name => name.replace(/[-, ]/g, '').replace(/[A-Z]/g, c => c.toLowerCase());
-  return normalize(a) === normalize(b);
+function getKey(name) {
+  return name.replace(/[-, ]/g, '').replace(/[A-Z]/g, letter => letter.toLowerCase());
 }
+
+// The editors map these fonts to the glyphs of a certain font and ignore replacements for them.
+const SYMBOL_FONTS = new Set(['Symbol', 'Wingdings'].map(getKey));
 
 /**
  * @param {string} line
@@ -47,12 +46,13 @@ function parseLine(line) {
  * @returns {Array<{font: string, replacement: string}>} a later line for the same font wins
  */
 function parse(text) {
-  let list = [];
-  for (const line of text.split('\n')) {
-    const item = parseLine(line);
-    if (item) list = [...list.filter(other => !isSameFont(other.font, item.font)), item];
+  const list = new Map();
+  for (const item of text.split('\n').map(parseLine)) {
+    if (!item) continue;
+    list.delete(getKey(item.font));
+    list.set(getKey(item.font), item);
   }
-  return list;
+  return [...list.values()];
 }
 
 /**
@@ -62,19 +62,19 @@ function parse(text) {
  * @returns {string}
  */
 function update(text, list) {
-  const rest = [...list];
+  const rest = new Map(list.map(item => [getKey(item.font), item]));
   const lines = [];
   for (const line of text ? text.replace(/\n$/, '').split('\n') : []) {
     const old = parseLine(line);
-    const index = old ? rest.findIndex(item => isSameFont(item.font, old.font)) : -1;
     if (!old) {
       lines.push(line);
-    } else if (index !== -1) {
-      const [{font, replacement}] = rest.splice(index, 1);
-      lines.push(`${font} = ${replacement}`);
+      continue;
     }
+    const item = rest.get(getKey(old.font));
+    if (item) lines.push(`${item.font} = ${item.replacement}`);
+    rest.delete(getKey(old.font));
   }
-  lines.push(...rest.map(({font, replacement}) => `${font} = ${replacement}`));
+  lines.push(...[...rest.values()].map(({font, replacement}) => `${font} = ${replacement}`));
   return lines.map(line => `${line}\n`).join('');
 }
 
@@ -85,82 +85,89 @@ function update(text, list) {
  */
 function validate(input) {
   if (!Array.isArray(input)) return {error: 'replacements must be an array'};
-  const list = [];
+  const list = new Map();
   for (const [index, item] of input.entries()) {
     const fail = reason => ({error: `Replacement ${index + 1}: ${reason}`});
     if (typeof item?.font !== 'string' || typeof item.replacement !== 'string') return fail('font and replacement must be strings');
     const font = item.font.trim();
     const replacement = item.replacement.trim();
-    if (!font || !replacement) return fail('font and replacement must not be empty');
+    if (!getKey(font) || !getKey(replacement)) return fail('font and replacement must not be empty');
     if (/\p{Cc}/u.test(font + replacement)) return fail('font names must not contain control characters');
     if (font.startsWith('#') || font.includes('=')) return fail('the missing font must not start with # or contain =');
-    if (isSameFont(font, replacement)) return fail('a font cannot replace itself');
-    if (list.some(other => isSameFont(other.font, font))) return fail(`${font} is listed twice`);
-    list.push({font, replacement});
+    if (getKey(font) === getKey(replacement)) return fail('a font cannot replace itself');
+    if (list.has(getKey(font))) return fail(`${font} is listed twice`);
+    list.set(getKey(font), {font, replacement});
   }
-  return {list};
+  return {list: [...list.values()]};
 }
 
 function readIfExists(file) {
   try {
     return fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '');
   } catch (err) {
-    if (err.code === 'ENOENT') return null;
+    if (err.code === 'ENOENT') return '';
     throw err;
   }
 }
 
 /**
- * Read what the last regeneration wrote.
- * @param {string} allFontsFile - path of AllFonts.js
- * @returns {{families: string[], applied: Array<[string, string]>}|null} null before the first regeneration
+ * Read what allfontsgen wrote to an AllFonts.js.
+ * @param {string} file
+ * @returns {{families: string[], pairs: Array<[string, string]>}|null} null without a complete file
  */
-function readGenerated(allFontsFile) {
-  const text = readIfExists(allFontsFile);
-  if (text === null) return null;
+function readAllFonts(file) {
+  const text = readIfExists(file);
   const readArray = key => {
     const match = text.match(new RegExp(`^window\\["${key}"\\] = (\\[$[^]*?^\\]);`, 'm'));
-    return match ? JSON.parse(match[1]) : [];
+    return match && JSON.parse(match[1]);
   };
-  return {
-    families: readArray('__fonts_infos').map(([name]) => name),
-    applied: readArray('__fonts_replacements')
-  };
+  const infos = readArray('__fonts_infos');
+  // The list of replacements is only written if there are any
+  return infos && {families: infos.map(([name]) => name), pairs: readArray('__fonts_replacements') ?? []};
 }
 
 /**
- * @param {{font: string, replacement: string}} item
- * @param {{families: string[], applied: Array<[string, string]>}|null} generated
- * @returns {string} "active", "pending" (not applied yet), "replacement-missing", or a reason why
- *   the line has no effect: "font-installed" or "not-supported"
+ * Compare the list with both AllFonts.js. A regeneration writes the one of the editors first and
+ * can fail before the one of the converter, so a replacement is only active if both have it.
+ * @param {Array<{font: string, replacement: string}>} list
+ * @param {Array<{families: string[], pairs: Array<[string, string]>}|null>} generated - for the editors and the converter
+ * @returns {{needsRegeneration: boolean, replacements: Array<{font: string, replacement: string, status: string}>}}
+ *   status: "active", "pending" (not applied yet), "replacement-missing", or a reason why the line
+ *   has no effect: "font-installed" or "not-supported"
  */
-function getStatus({font, replacement}, generated) {
-  if (SYMBOL_FONTS.some(name => isSameFont(name, font))) return 'not-supported';
-  if (!generated) return 'pending';
-  if (generated.applied.some(pair => isSameFont(pair[0], font) && isSameFont(pair[1], replacement))) return 'active';
-  const isInstalled = name => generated.families.some(family => isSameFont(family, name));
-  if (isInstalled(font)) return 'font-installed';
-  return isInstalled(replacement) ? 'pending' : 'replacement-missing';
+function addStatus(list, generated) {
+  const isKnown = generated.every(Boolean);
+  const installed = new Set(isKnown ? generated[0].families.map(getKey) : []);
+  const applied = generated.map(file => new Map(file?.pairs.map(pair => pair.map(getKey))));
+  const getStatus = ({font, replacement}) => {
+    if (SYMBOL_FONTS.has(getKey(font))) return 'not-supported';
+    if (!isKnown) return 'pending';
+    if (applied.every(pairs => pairs.get(getKey(font)) === getKey(replacement))) return 'active';
+    if (installed.has(getKey(font))) return 'font-installed';
+    return installed.has(getKey(replacement)) ? 'pending' : 'replacement-missing';
+  };
+  const replacements = list.map(item => ({...item, status: getStatus(item)}));
+
+  // A removed or changed line stays in effect until the next regeneration
+  const wanted = new Map(list.map(item => [getKey(item.font), getKey(item.replacement)]));
+  const isOutdated = pairs => [...pairs].some(([font, replacement]) => wanted.get(font) !== replacement);
+  const isDifferent = JSON.stringify([...applied[0]]) !== JSON.stringify([...applied[1]]);
+  return {
+    needsRegeneration: isDifferent || applied.some(isOutdated) || replacements.some(item => item.status === 'pending'),
+    replacements
+  };
 }
 
 const getRevision = text => crypto.createHash('sha256').update(text).digest('hex');
 
 /**
  * @param {string} file - path of font-replacements.txt
- * @param {string} allFontsFile - path of AllFonts.js
+ * @param {string[]} allFontsFiles - paths of AllFonts.js for the editors and the converter
  * @returns {{revision: string, needsRegeneration: boolean, replacements: Array<{font: string, replacement: string, status: string}>}}
  */
-function read(file, allFontsFile) {
-  const text = readIfExists(file) ?? '';
-  const generated = readGenerated(allFontsFile);
-  const replacements = parse(text).map(item => ({...item, status: getStatus(item, generated)}));
-  // A removed or changed line stays in effect until the next regeneration
-  const isOutdated = ([font, replacement]) => !replacements.some(item => isSameFont(item.font, font) && isSameFont(item.replacement, replacement));
-  return {
-    revision: getRevision(text),
-    needsRegeneration: replacements.some(item => item.status === 'pending') || Boolean(generated?.applied.some(isOutdated)),
-    replacements
-  };
+function read(file, allFontsFiles) {
+  const text = readIfExists(file);
+  return {revision: getRevision(text), ...addStatus(parse(text), allFontsFiles.map(readAllFonts))};
 }
 
 /**
@@ -172,7 +179,7 @@ function read(file, allFontsFile) {
  * @returns {boolean} false if the file was changed in the meantime
  */
 function save(file, revision, list) {
-  const text = readIfExists(file) ?? '';
+  const text = readIfExists(file);
   if (getRevision(text) !== revision) return false;
   const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${process.pid}.${Date.now()}.tmp`);
   try {
@@ -185,4 +192,4 @@ function save(file, revision, list) {
   return true;
 }
 
-module.exports = {parse, read, readGenerated, save, update, validate};
+module.exports = {parse, read, readAllFonts, save, update, validate};
