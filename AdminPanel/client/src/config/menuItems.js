@@ -16,6 +16,7 @@ import AiIntegration from '../pages/AiIntegration';
 import Settings from '../pages/Settings/Settings';
 import Example from '../pages/Example/Example';
 import Forgotten from '../pages/Forgotten/Forgotten';
+import Fonts from '../pages/Fonts/Fonts';
 import About from '../pages/About/About';
 
 export const menuItems = [
@@ -27,6 +28,7 @@ export const menuItems = [
   {key: 'expiration', label: 'Expiration', path: '/expiration', component: Expiration, iconIndex: 6},
   {key: 'request-filtering', label: 'Request Filtering', path: '/request-filtering', component: RequestFiltering, iconIndex: 7},
   {key: 'wopi-settings', label: 'WOPI Settings', path: '/wopi-settings', component: WOPISettings, iconIndex: 8},
+  {key: 'fonts', label: 'Fonts', path: '/fonts', component: Fonts, iconIndex: 16},
   {key: 'logger-config', label: 'Logger Config', path: '/logger-config', component: LoggerConfig, iconIndex: 10},
   {key: 'settings', label: 'Settings', path: '/settings', component: Settings, iconIndex: 11},
   {key: 'forgotten', label: 'Forgotten Files', path: '/forgotten', component: Forgotten, iconIndex: 12},
