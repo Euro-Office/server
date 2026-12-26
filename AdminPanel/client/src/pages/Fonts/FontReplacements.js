@@ -9,6 +9,7 @@ import Button from '../../components/Button/Button';
 import Input from '../../components/Input/Input';
 import Note from '../../components/Note/Note';
 import Section from '../../components/Section/Section';
+import FamilySelect from './FamilySelect';
 import {errorText} from './errorText';
 import styles from './Fonts.module.scss';
 
@@ -131,13 +132,12 @@ function FontReplacements({hasNewFonts, isRegenerating}) {
                   <Input aria-label='Missing font' value={row.font} onChange={font => setRow(row.id, {font})} disabled={isSaving} width='100%' />
                 </td>
                 <td>
-                  <Input
+                  <FamilySelect
                     aria-label='Use instead'
+                    families={families}
                     value={row.replacement}
                     onChange={replacement => setRow(row.id, {replacement})}
                     disabled={isSaving}
-                    width='100%'
-                    list='font-families'
                   />
                 </td>
                 <td>{statusText(row)}</td>
@@ -157,11 +157,6 @@ function FontReplacements({hasNewFonts, isRegenerating}) {
         </table>
       )}
       {edit?.rows.length === 0 && <p className={styles.empty}>No font replacements</p>}
-      <datalist id='font-families'>
-        {families.map(family => (
-          <option key={family} value={family} />
-        ))}
-      </datalist>
 
       <div className={styles.notes} role='status'>
         {error && (
