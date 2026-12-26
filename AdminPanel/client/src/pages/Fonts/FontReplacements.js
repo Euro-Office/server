@@ -22,7 +22,31 @@ const STATUS_TEXT = {
 };
 
 let nextId = 0;
-const newRow = (font = '', replacement = '') => ({id: nextId++, font, replacement});
+// index: the place in the saved list, place: the automatic row that a new row is shown in place of,
+// isNew: the row gets the focus, because it may be far above the button
+const newRow = (font = '', replacement = '', position = {}) => ({id: nextId++, font, replacement, ...position});
+
+// Two names are the same font if only case, spaces, dashes and commas differ, like on the server
+const getKey = name => name.replace(/[-, ]/g, '').toLowerCase();
+
+// The rows as they are shown: the saved ones, the new ones and, below a button that shows them, the
+// automatic ones. A row that is changed or removed stays where it is until the list is saved, also
+// when the automatic ones are hidden.
+const getLines = ({rows, original}, automaticRows, isExpanded) => {
+  const automatic = new Map(automaticRows.map(item => [getKey(item.font), rows.find(row => row.place === item.font) ?? item]));
+  const saved = original.map(({font}, index) => {
+    const key = getKey(font);
+    const line = rows.find(row => row.index === index) ?? automatic.get(key);
+    automatic.delete(key);
+    return line;
+  });
+  const own = saved.filter(Boolean);
+  const others = [...automatic.values()];
+  const added = rows.filter(row => !own.includes(row) && !others.includes(row));
+  const changed = others.filter(({id}) => id !== undefined);
+  const count = others.length - changed.length;
+  return [...own, ...added, ...(count ? [{count}] : []), ...(isExpanded ? others : changed)];
+};
 
 // The list as it is sent to the server: trimmed and without empty rows
 const toList = rows => rows.map(row => ({font: row.font.trim(), replacement: row.replacement.trim()})).filter(row => row.font || row.replacement);
@@ -38,7 +62,7 @@ const isChanged = ({rows, original}) => {
 const startEdit = ({revision, replacements}) => ({
   revision,
   original: toList(replacements),
-  rows: replacements.map(({font, replacement}) => newRow(font, replacement))
+  rows: replacements.map(({font, replacement}, index) => newRow(font, replacement, {index}))
 });
 
 function FontReplacements({hasNewFonts, isRegenerating}) {
@@ -46,6 +70,9 @@ function FontReplacements({hasNewFonts, isRegenerating}) {
   const [saved, setSaved] = useState(null);
   const [edit, setEdit] = useState(null);
   const [families, setFamilies] = useState([]);
+  // What the editors use by themselves for common fonts that are missing
+  const [automatic, setAutomatic] = useState([]);
+  const [isExpanded, setIsExpanded] = useState(false);
   const [error, setError] = useState('');
   const [isConflict, setIsConflict] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -56,7 +83,9 @@ function FontReplacements({hasNewFonts, isRegenerating}) {
       setSaved(data);
       // Keep what the user is typing, with the revision it is based on
       setEdit(prev => (prev && isChanged(prev) && !isDiscarding ? prev : startEdit(data)));
-      setFamilies(await fetchFontFamilies());
+      const fonts = await fetchFontFamilies();
+      setFamilies(fonts.families);
+      setAutomatic(fonts.automatic ?? []);
     } catch (err) {
       setError(`Failed to load the font replacements: ${errorText(err)}`);
     }
@@ -110,12 +139,14 @@ function FontReplacements({hasNewFonts, isRegenerating}) {
     return STATUS_TEXT[status] ?? 'Not saved';
   };
 
+  const lines = edit ? getLines(edit, automatic, isExpanded) : [];
+
   return (
     <Section
       title='Font Replacements'
       description='Choose which installed font to use when a document asks for a font that is not installed. The document itself is not changed.'
     >
-      {edit?.rows.length > 0 && (
+      {lines.length > 0 && (
         <table className={styles.table}>
           <thead>
             <tr>
@@ -126,37 +157,70 @@ function FontReplacements({hasNewFonts, isRegenerating}) {
             </tr>
           </thead>
           <tbody>
-            {edit.rows.map(row => (
-              <tr key={row.id}>
-                <td>
-                  <Input aria-label='Missing font' value={row.font} onChange={font => setRow(row.id, {font})} disabled={isSaving} width='100%' />
-                </td>
-                <td>
-                  <FamilySelect
-                    aria-label='Use instead'
-                    families={families}
-                    value={row.replacement}
-                    onChange={replacement => setRow(row.id, {replacement})}
-                    disabled={isSaving}
-                  />
-                </td>
-                <td>{statusText(row)}</td>
-                <td>
-                  <button
-                    className={styles.removeButton}
-                    onClick={() => setRows(rows => rows.filter(({id}) => id !== row.id))}
-                    disabled={isSaving}
-                    aria-label={`Remove the replacement for ${row.font}`}
-                  >
-                    Remove
-                  </button>
-                </td>
-              </tr>
-            ))}
+            {lines.map(row =>
+              row.count ? (
+                <tr key='toggle'>
+                  <td colSpan={4} className={styles.toggle}>
+                    <button className={styles.toggleButton} onClick={() => setIsExpanded(!isExpanded)} aria-expanded={isExpanded}>
+                      <span aria-hidden='true'>{isExpanded ? '▾' : '▸'}</span> Automatic replacements ({row.count})
+                    </button>
+                  </td>
+                </tr>
+              ) : row.id === undefined ? (
+                <tr key={row.font} className={styles.automatic}>
+                  <td>{row.font}</td>
+                  <td>{row.replacement}</td>
+                  <td>Automatic</td>
+                  <td>
+                    <button
+                      className={styles.removeButton}
+                      onClick={() => setRows(rows => [...rows, newRow(row.font, row.replacement, {place: row.font})])}
+                      disabled={isSaving}
+                      aria-label={`Change the replacement for ${row.font}`}
+                    >
+                      Change
+                    </button>
+                  </td>
+                </tr>
+              ) : (
+                <tr key={row.id}>
+                  <td>
+                    <Input
+                      aria-label='Missing font'
+                      value={row.font}
+                      onChange={font => setRow(row.id, {font})}
+                      disabled={isSaving}
+                      width='100%'
+                      autoFocus={row.isNew}
+                    />
+                  </td>
+                  <td>
+                    <FamilySelect
+                      aria-label='Use instead'
+                      families={families}
+                      value={row.replacement}
+                      onChange={replacement => setRow(row.id, {replacement})}
+                      disabled={isSaving}
+                    />
+                  </td>
+                  <td>{statusText(row)}</td>
+                  <td>
+                    <button
+                      className={styles.removeButton}
+                      onClick={() => setRows(rows => rows.filter(({id}) => id !== row.id))}
+                      disabled={isSaving}
+                      aria-label={`Remove the replacement for ${row.font}`}
+                    >
+                      Remove
+                    </button>
+                  </td>
+                </tr>
+              )
+            )}
           </tbody>
         </table>
       )}
-      {edit?.rows.length === 0 && <p className={styles.empty}>No font replacements</p>}
+      {edit && lines.length === 0 && <p className={styles.empty}>No font replacements</p>}
 
       <div className={styles.notes} role='status'>
         {error && (
@@ -173,7 +237,7 @@ function FontReplacements({hasNewFonts, isRegenerating}) {
       </div>
 
       <div className={styles.buttons}>
-        <button className={styles.addButton} onClick={() => setRows(rows => [...rows, newRow()])} disabled={!edit || isSaving}>
+        <button className={styles.addButton} onClick={() => setRows(rows => [...rows, newRow('', '', {isNew: true})])} disabled={!edit || isSaving}>
           Add Replacement
         </button>
         <Button onClick={handleSave} disabled={!edit || isSaving || !isChanged(edit)} disableResult={true}>

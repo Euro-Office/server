@@ -285,7 +285,7 @@ export const uploadFont = file =>
 
 export const deleteFont = name => requestFonts(`/${encodeURIComponent(name)}`, {method: 'DELETE'});
 
-export const fetchFontFamilies = async () => (await requestFonts('/families')).families;
+export const fetchFontFamilies = () => requestFonts('/families');
 
 export const fetchFontReplacements = () => requestFonts('/replacements');
 
