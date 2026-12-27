@@ -1315,7 +1315,8 @@ function isFinalSavePendingStatusInfo(statusInfo) {
   return statusInfo >= FINAL_SAVE_PENDING_STATUS_INFO;
 }
 
-const buildVersion = '4.1.2';
+// Release builds replace this line with the fixed version. Editors only open if it equals theirs.
+const buildVersion = process.env.PRODUCT_VERSION || '4.1.2';
 const buildNumber = 37;
 
 exports.TaskQueueData = TaskQueueData;
