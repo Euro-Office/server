@@ -1,8 +1,13 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import AppMenuSprite from '../../../assets/AppMenuSprite.svg';
 import styles from './MenuItem.module.scss';
 
 const SPRITE_ICON_SIZE = 24;
-const SPRITE_TOTAL_HEIGHT = 384;
+const SPRITE_TOTAL_HEIGHT = 408;
 
 function MenuItem({label, isActive, onClick, iconIndex}) {
   const renderIcon = () => {
