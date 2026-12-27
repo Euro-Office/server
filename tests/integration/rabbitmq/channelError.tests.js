@@ -156,3 +156,22 @@ test('a consumer channel closed by the broker is opened again, and its delivery 
   expect(status.messageCount).toBe(0);
   expect(queue.channelConvertResponseReceive.isClosed).not.toBe(true);
 }, 30000);
+
+test('a broker cancellation restores the consumer without reconnecting', async () => {
+  const connection = queue.connection;
+  const old = queue.channelConvertResponseReceive;
+  // Deleting the queue sends basic.cancel without closing its consumer channel.
+  await rpc(queue.channelConvertResponse, 'deleteQueue', responseName, {});
+  const replacement = await reopened('channelConvertResponseReceive', old);
+  expect(queue.connection).toBe(connection);
+  expect(old.isClosed).toBe(true);
+
+  const payload = {id: randomUUID()};
+  const response = next(queue, 'response');
+  await queue.addResponse(payload, true);
+  const [data, ack] = await response;
+  expect(JSON.parse(data)).toEqual(payload);
+  ack();
+  const status = await rpc(replacement, 'checkQueue', responseName);
+  expect(status.consumerCount).toBe(1);
+}, 30000);
