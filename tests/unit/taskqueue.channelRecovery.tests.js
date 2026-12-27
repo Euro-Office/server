@@ -88,6 +88,40 @@ describe('RabbitMQ channel closed by the broker', () => {
     }
   });
 
+  test.each(['channelConvertTaskReceive', 'channelConvertResponseReceive', 'channelConvertDead'])(
+    'a broker cancellation on %s restores just that consumer',
+    async field => {
+      await initAll();
+      const old = queue[field];
+      old.close = jest.fn(() => old.emit('close'));
+      const consumes = core.consumePromise.mock.calls.length;
+
+      broker.consumers.get(old)(null);
+      await jest.advanceTimersByTimeAsync(core.RECONNECT_TIMEOUT);
+
+      expect(old.close).toHaveBeenCalledTimes(1);
+      expect(queue[field]).not.toBe(old);
+      expect(broker.consumers.has(queue[field])).toBe(true);
+      expect(core.consumePromise.mock.calls.length).toBe(consumes + 1);
+      expect(broker.connections[0].close).not.toHaveBeenCalled();
+    }
+  );
+
+  test('a cancellation on a replaced channel leaves the new consumer alone', async () => {
+    await initAll();
+    const old = queue.channelConvertResponseReceive;
+    old.close = jest.fn();
+    brokerClosesChannel(old);
+    await jest.advanceTimersByTimeAsync(core.RECONNECT_TIMEOUT);
+    const replacement = queue.channelConvertResponseReceive;
+
+    broker.consumers.get(old)(null);
+    await jest.advanceTimersByTimeAsync(core.RECONNECT_TIMEOUT);
+
+    expect(old.close).not.toHaveBeenCalled();
+    expect(queue.channelConvertResponseReceive).toBe(replacement);
+  });
+
   test('a consumer channel opened again consumes again, with its prefetch and queue', async () => {
     await initAll();
     const old = queue.channelConvertTaskReceive;

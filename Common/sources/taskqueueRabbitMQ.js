@@ -70,6 +70,14 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
     let conn = null;
     let connectionLost = false;
     const isConnectionInUse = () => !connectionLost && !taskqueue.isClose && taskqueue.connection === conn;
+    // amqplib delivers null on basic.cancel. Close just this channel so its
+    // close handler declares the queue and registers the consumer again.
+    function closeCancelledConsumer(field, channel) {
+      if (isConnectionInUse() && isLiveChannel(taskqueue, field, channel)) {
+        operationContext.global.logger.warn('[AMQP] consumer cancelled on %s', field);
+        channel.close();
+      }
+    }
     try {
       conn = yield rabbitMQCore.connetPromise(() => {
         connectionLost = true;
@@ -125,6 +133,10 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
               channel,
               cfgRabbitQueueConvertTask.name,
               message => {
+                if (!message) {
+                  closeCancelledConsumer('channelConvertTaskReceive', channel);
+                  return;
+                }
                 co(function* () {
                   // Settle only on the channel that delivered the message: a
                   // conversion can outlive its channel, and an unknown delivery
@@ -139,9 +151,7 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
                   };
                   const redelivered = yield* pushBackRedeliveredRabbit(taskqueue, message, ack, nack);
                   if (!redelivered) {
-                    if (message) {
-                      taskqueue.emit('task', message.content.toString(), ack, nack);
-                    }
+                    taskqueue.emit('task', message.content.toString(), ack, nack);
                   }
                 });
               },
@@ -175,6 +185,8 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
                     },
                     isLive
                   );
+                } else {
+                  closeCancelledConsumer('channelConvertResponseReceive', channel);
                 }
               },
               optionsReceive
@@ -228,6 +240,8 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
                       },
                       isLive
                     );
+                  } else {
+                    closeCancelledConsumer('channelConvertDead', channel);
                   }
                 }
               },
