@@ -49,7 +49,7 @@ Database, storage, RabbitMQ and Redis tests need running services, see `.github/
 The installed services are packed binaries. To use a debugger, run DocService from source in the container (`docker compose exec eo bash`):
 
 ```sh
-make server/common            # sets the version, without it editors refuse to open
+make server/docservice        # needed once, installs the dependencies
 supervisorctl stop docservice
 cd /var/www/euro-office/documentserver/server/DocService
 runuser -u ds -- env HOME=/home/ds NODE_ENV=production-linux \
@@ -64,7 +64,7 @@ runuser -u ds -- env HOME=/home/ds NODE_ENV=production-linux \
 
 ## Known traps
 
-- `make server/common` changes `Common/sources/commondefines.js` and `Common/npm-shrinkwrap.json`. Don't commit that
+- Editors only open if the server has the same version. Outside release builds it comes from `PRODUCT_VERSION`, which the dev container sets
 - `make sdkjs` restarts the installed docservice. Stop it again if you run DocService from source
 - There can be several DocService processes, so shared state belongs in Redis or the database, not in memory
 
