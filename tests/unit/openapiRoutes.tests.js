@@ -74,7 +74,16 @@ describe('OpenAPI annotations', () => {
   });
 
   test('document the core public routes', () => {
-    const core = ['post /converter', 'post /command', 'post /docbuilder', 'get /healthcheck'];
+    const core = [
+      'post /converter',
+      'get /ConvertService.ashx',
+      'post /ConvertService.ashx',
+      'post /command',
+      'get /coauthoring/CommandService.ashx',
+      'post /coauthoring/CommandService.ashx',
+      'post /docbuilder',
+      'get /healthcheck'
+    ];
     expect(core.filter(operation => !documented.includes(operation))).toEqual([]);
   });
 });
