@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 // WOPI-derived outbound requests must not bypass the externalRequest protection (ALLOWED_HOST is named by an ipfilter rule the way an administrator would; DENIED_HOST is not)
 const ALLOWED_HOST = '127.0.0.1';
 const DENIED_HOST = '127.0.0.2';

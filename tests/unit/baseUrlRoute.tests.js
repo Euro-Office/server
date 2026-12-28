@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 // Bug 83134: /baseurl reflected X-Forwarded-* as text/html. The computed base url itself is covered by getBaseUrlByRequest in utils.tests.js
 
 'use strict';
