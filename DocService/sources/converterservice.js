@@ -486,10 +486,15 @@ function convertRequest(req, res, isJson) {
  *         Downloads the file from `url` and converts it to `outputtype`.
  *         The conversion result is cached under `key`: repeating a request with the same `key`
  *         and output format returns the existing result (or its progress) without downloading `url` again.
+ *         Most conversion errors are cached too, so use a new `key` after fixing the source; download,
+ *         size limit, temporary and, by default, password errors are retried.
+ *         Without `key` the server creates one (prefix `conv_`) that the response does not include.
  *         Parameters are read from the JSON body, or from the query string if the body is not valid JSON.
- *         With `async: true` the call returns at once and has to be repeated with the same parameters
- *         until `endConvert` is true; otherwise it waits until the conversion ends or times out.
- *         The response is XML instead of JSON if the `Accept` header prefers `application/xml` or `text/xml`.
+ *         With `async: true` and a `key` the call returns at once and has to be repeated with the same
+ *         parameters until `endConvert` is true; otherwise it waits until the conversion ends or times out.
+ *         Without `key`, `async` is ignored.
+ *         The response is XML (sent as `text/xml`) instead of JSON if the `Accept` header prefers
+ *         `application/xml`; `Accept: text/xml` does not switch.
  *       security:
  *         - inboxJwt: []
  *         - {}
@@ -512,7 +517,7 @@ function convertRequest(req, res, isJson) {
  *               schema:
  *                 $ref: '#/components/schemas/ConvertResponseXml'
  *         '403':
- *           $ref: '#/components/responses/IpFilterDenied'
+ *           $ref: '#/components/responses/DisabledOrIpFiltered'
  * components:
  *   parameters:
  *     ShardKey:
@@ -528,7 +533,13 @@ function convertRequest(req, res, isJson) {
  *         type: string
  *   responses:
  *     IpFilterDenied:
- *       description: Rejected by the IP filter (`services.CoAuthoring.ipfilter`).
+ *       description: >-
+ *         Rejected by the IP filter. It is off unless `services.CoAuthoring.ipfilter.useforrequest` is set,
+ *         and the status is `services.CoAuthoring.ipfilter.errorcode` (default 403).
+ *     DisabledOrIpFiltered:
+ *       description: >-
+ *         The service is disabled (`services.CoAuthoring.server.convertServiceEnable` or `docbuilderEnable`,
+ *         always 403), or the request was rejected by the IP filter (see IpFilterDenied).
  *   schemas:
  *     ConvertRequest:
  *       type: object
@@ -555,25 +566,25 @@ function convertRequest(req, res, isJson) {
  *           pattern: '^[0-9-.a-zA-Z_=]*$'
  *           description: >-
  *             Identifier of the conversion. Results are cached per `key` and output format,
- *             so use a new key whenever the source changes.
+ *             so use a new key whenever the source changes. Optional, but required for `async`.
  *         title:
  *           type: string
  *           description: File name used for the result URL; its extension is replaced by the output extension.
  *         async:
  *           type: [boolean, string]
- *           description: Return immediately instead of waiting for the result. The string `"true"` is accepted.
+ *           description: Return immediately instead of waiting for the result. The string `"true"` is accepted. Ignored without `key`.
  *         password:
  *           type: string
  *           maxLength: 255
  *           description: Password of an encrypted source file.
  *         codePage:
  *           type: integer
- *           description: Windows code page of a text or CSV source, for example 65001 (UTF-8, the default). Unknown values fall back to UTF-8.
+ *           description: Windows code page of a text or CSV source, for example 65001 (UTF-8, the default). Unknown values, and currently 28596, fall back to UTF-8.
  *         delimiter:
  *           type: [integer, string]
  *           description: >-
- *             CSV delimiter: 0 none, 1 tab, 2 semicolon, 3 colon, 4 comma (default), 5 space.
- *             Ignored for `tsv`, which always uses tab.
+ *             CSV delimiter: 1 tab, 2 semicolon, 3 colon, 4 comma, 5 space. 0 or omitted selects the default:
+ *             tab for `tsv`, semicolon for `scsv`, comma otherwise.
  *         delimiterChar:
  *           type: string
  *           description: Custom CSV delimiter character.
@@ -595,7 +606,7 @@ function convertRequest(req, res, isJson) {
  *         thumbnail:
  *           $ref: '#/components/schemas/ConvertThumbnail'
  *         documentRenderer:
- *           type: object
+ *           type: [object, string]
  *           description: Text layout options for the converter (`textAssociation`). May be a JSON string.
  *           properties:
  *             textAssociation:
@@ -684,11 +695,13 @@ function convertRequestJson(req, res) {
  *       summary: Convert a document (legacy, query string)
  *       description: >-
  *         Same as `POST /converter` with the parameters in the query string. Responds with XML
- *         unless the `Accept` header prefers JSON.
+ *         unless the `Accept` header prefers JSON. Query values arrive as strings, so `pdf.pdfa` and
+ *         `pdf.form` only work as booleans from a JSON body or token (`pdf[form]=false` even counts as true).
  *       security:
  *         - inboxJwt: []
  *         - {}
  *       parameters:
+ *         - $ref: '#/components/parameters/ShardKey'
  *         - name: params
  *           in: query
  *           style: form
@@ -706,7 +719,7 @@ function convertRequestJson(req, res) {
  *               schema:
  *                 $ref: '#/components/schemas/ConvertResponse'
  *         '403':
- *           $ref: '#/components/responses/IpFilterDenied'
+ *           $ref: '#/components/responses/DisabledOrIpFiltered'
  *     post:
  *       operationId: convertLegacyPost
  *       tags: [Conversion]
@@ -735,7 +748,7 @@ function convertRequestJson(req, res) {
  *               schema:
  *                 $ref: '#/components/schemas/ConvertResponse'
  *         '403':
- *           $ref: '#/components/responses/IpFilterDenied'
+ *           $ref: '#/components/responses/DisabledOrIpFiltered'
  */
 function convertRequestXml(req, res) {
   return convertRequest(req, res, false);
@@ -751,10 +764,16 @@ function convertRequestXml(req, res) {
  *       tags: [Docbuilder]
  *       summary: Run a docbuilder script
  *       description: >-
- *         Runs a docbuilder script given by `url` or as the raw request body. Without `key` the server
- *         creates one (prefix `bld_`) and queues the script; repeat the request with the returned `key`
- *         to poll an async run. Note that any non-empty body without `url` is stored as the script,
- *         including a JSON polling body.
+ *         Runs a docbuilder script given by `url` or as the raw request body. A request with a new `key`,
+ *         or without one (the server then creates one with prefix `bld_`), queues the script.
+ *         Without a token, any non-empty body is stored as the script unless it is JSON with `url`.
+ *         With a token, put `url` and the other parameters in it: if it carries `url`, the body is ignored.
+ *         Otherwise any non-empty body, JSON included, is the script, and the token needs the claim
+ *         `operation: docbuilder` (`services.CoAuthoring.token.requireOperationForUnsignedSource`,
+ *         default true), else the answer is error -8.
+ *         To poll an async run, send `key` without a body (in the token, sent in the header or query
+ *         string, or in the query string without a token). A body sent while polling replaces the script,
+ *         also of a run that is still queued.
  *       security:
  *         - inboxJwt: []
  *         - {}
@@ -777,7 +796,7 @@ function convertRequestXml(req, res) {
  *               schema:
  *                 $ref: '#/components/schemas/DocbuilderResponse'
  *         '403':
- *           $ref: '#/components/responses/IpFilterDenied'
+ *           $ref: '#/components/responses/DisabledOrIpFiltered'
  * components:
  *   schemas:
  *     DocbuilderRequest:
@@ -790,7 +809,7 @@ function convertRequestXml(req, res) {
  *           description: URL of the `.docbuilder` script.
  *         key:
  *           type: string
- *           description: Key of an existing run, returned by an earlier request.
+ *           description: Identifier of the run. A new key starts a run; the key of an earlier run returns its state.
  *         async:
  *           type: [boolean, string]
  *           description: Return immediately instead of waiting for the result. The string `"true"` is accepted.

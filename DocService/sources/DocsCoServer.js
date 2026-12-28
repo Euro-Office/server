@@ -1899,7 +1899,16 @@ function createSaveTimer(ctx, docId, opt_userId, opt_userIndex, opt_userLcid, op
  *         `token.inbox.header` header with the `token.inbox.prefix` prefix (default `Authorization: Bearer`).
  *         A body token takes precedence over the header. The decoded claims, and the claims inside its
  *         `payload` and `query` objects, are merged into the request parameters; with
- *         `services.CoAuthoring.server.tokenRequiredParams` (default true) the parameters outside the token are ignored.
+ *         `services.CoAuthoring.server.tokenRequiredParams` (default true) the parameters outside the token are ignored
+ *         (with false, commands refuse them with error 6).
+ *
+ *         The claim `operation` (`converter`, `docbuilder` or `command`, top level only) states what the token is for.
+ *         `services.CoAuthoring.token.purposeCheck` controls the check: `validate` (default) rejects a claim for
+ *         another endpoint, `strict` also requires the claim, `off` skips these checks. Unless `off`, tokens with
+ *         editor fields (for example `editorConfig` or `docId`) are rejected, and a `command` or `docbuilder` token
+ *         without the claim may only carry the fields that endpoint reads; an extra field gives error 6 (command)
+ *         or -8 (docbuilder). An `operation` of `download` or `callback` (the values the
+ *         server puts on its own tokens) and an `operation` inside `payload` or `query` are always rejected.
  */
 function getRequestParams(ctx, req, purpose) {
   return co(function* () {
@@ -4743,7 +4752,7 @@ exports.setLicenseInfo = async function (globalCtx, data, original) {
  *       operationId: healthcheck
  *       tags: [Health]
  *       summary: Health check
- *       description: Checks the database, Redis, pubsub, queue and storage connections. Always answers HTTP 200; the body says whether all checks passed.
+ *       description: Checks the database, editor data store (in memory or Redis), pubsub, queue and storage. The body says whether all checks passed; a failed check still answers HTTP 200.
  *       security: []
  *       responses:
  *         '200':
@@ -5148,7 +5157,7 @@ function* commandHandle(ctx, params, req, output) {
  *           license: '#/components/schemas/CommandLicense'
  *     CommandInfo:
  *       type: object
- *       description: Notifies the callback with the current document status (1 or 4) and returns the connected users. Fails with error 1 if the document was never opened.
+ *       description: Notifies the callback with the current document status (1 or 4) and returns the users editing it. Fails with error 1 if the document was never opened. Error 0 does not confirm delivery, a failed callback request is not reported.
  *       required: [c, key]
  *       properties:
  *         c:
@@ -5207,7 +5216,7 @@ function* commandHandle(ctx, params, req, output) {
  *           description: Logged only.
  *     CommandForcesave:
  *       type: object
- *       description: Saves the document while editing continues; the result arrives as callback status 6. Returns error 4 if there are no changes since the last save.
+ *       description: Saves the document while editing continues; the result arrives as callback status 6. Returns error 4 if there are no changes since the last save. While a participant edits an encrypted document or the server is shutting down, nothing is saved but the error is still 0.
  *       required: [c, key]
  *       properties:
  *         c:
@@ -5321,7 +5330,7 @@ function* commandHandle(ctx, params, req, output) {
  *           type: array
  *           items:
  *             type: string
- *           description: For `info`, ids of the connected users.
+ *           description: For `info`, ids of the connected users with edit access (view-only users are not listed).
  *         version:
  *           type: string
  *           description: For `version`, server version as `<version>.<build>`.
@@ -5342,12 +5351,25 @@ function* commandHandle(ctx, params, req, output) {
  *           description: For `license`, server license state.
  *         quota:
  *           type: object
- *           description: For `license`, unique users in the current license period.
+ *           description: For `license`, one record per unique user (editors and viewers) in the current license period.
  *           properties:
  *             users:
- *               type: object
+ *               type: array
+ *               items:
+ *                 $ref: '#/components/schemas/LicenseUser'
  *             users_view:
- *               type: object
+ *               type: array
+ *               items:
+ *                 $ref: '#/components/schemas/LicenseUser'
+ *     LicenseUser:
+ *       type: object
+ *       description: May carry further stored user information.
+ *       properties:
+ *         userid:
+ *           type: string
+ *         expire:
+ *           type: string
+ *           format: date-time
  */
 // Command from the server (specifically teamlab)
 exports.commandFromServer = function (req, res) {

@@ -917,13 +917,16 @@ TaskQueueData.prototype = {
  *         Sent to the `callbackUrl` of the document (or the `callback` of an `info` command) when users
  *         connect or disconnect (status 1, 4), when the document is saved after the last user left
  *         (2, 3), on force save (6, 7) and for mail merge (5). When outbox JWT is enabled
- *         (`services.CoAuthoring.token.enable.request.outbox`, unless the URL matches
- *         `token.outbox.urlExclusionRegex`) the request carries the outbox token twice: as `token` in the
- *         body (claims are the payload fields) and in the `token.outbox.header` header, default `Authorization: Bearer` (claims wrapped
- *         in `payload`). If the header token of a save callback would exceed 7168 bytes, `changesurl` and
+ *         (`services.CoAuthoring.token.enable.request.outbox`, unless the URL contains the text of
+ *         `token.outbox.urlExclusionRegex`, which is matched literally, not as a regular expression) the request
+ *         carries the outbox token twice: as `token` in the body (claims are the payload fields) and in the
+ *         `token.outbox.header` header, default `Authorization: Bearer` (payload fields wrapped in `payload`).
+ *         Both also carry the top-level claim `operation: callback`. If the header token of a save callback would exceed 7168 bytes, `changesurl` and
  *         `history` are removed from the body fields and the header token (the body `token` keeps them).
- *         Failed deliveries of status 2 are retried with backoff
- *         (`services.CoAuthoring.callbackBackoffOptions`).
+ *         Deliveries of status 2 and 3 that fail with a network error or a status listed in
+ *         `services.CoAuthoring.callbackBackoffOptions.httpStatus` (default 429 and 5xx) are retried with backoff,
+ *         except for encrypted documents and during shutdown. Other statuses and a reply with a non-zero `error`
+ *         are not retried.
  *       security:
  *         - outboxJwt: []
  *         - {}
@@ -969,7 +972,7 @@ TaskQueueData.prototype = {
  *           description: Document state (`c_oAscServerStatus`).
  *           oneOf:
  *             - const: 1
- *               description: Being edited; `users` lists the connected users (Editing).
+ *               description: Being edited; `users` lists the users editing (Editing).
  *             - const: 2
  *               description: All users left and the document is ready to be stored from `url` (MustSave).
  *             - const: 3
@@ -999,7 +1002,7 @@ TaskQueueData.prototype = {
  *           type: array
  *           items:
  *             type: string
- *           description: Status 1, connected user ids; status 2, 3, 6, 7, the user of the last change; status 5, the user who started the merge.
+ *           description: Status 1, ids of connected users with edit access, empty if they all left with unsaved changes; status 2, 3, 6, 7, the user of the last change; status 5, the user who started the merge.
  *         actions:
  *           type: array
  *           items:
@@ -1461,7 +1464,7 @@ const c_oAscUserAction = {
  *         - const: 1
  *           description: Missing or non-string `key`, unknown document, or no forgotten file for the key (DocumentIdError).
  *         - const: 2
- *           description: The `info` command could not notify a callback, for example a URL that is blocked or no stored callback (ParseError).
+ *           description: The `info` command has no usable callback URL, for example a blocked URL or no stored callback (ParseError). A failed callback request is not reported.
  *         - const: 3
  *           description: Internal error (UnknownError).
  *         - const: 4
