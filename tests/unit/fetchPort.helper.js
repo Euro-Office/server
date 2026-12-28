@@ -33,6 +33,11 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 // Shared by the in-process HTTP suites: fetch refuses the WHATWG bad-port list, and an ephemeral
 // port occasionally lands on one of them. Only those exact ports are retried.
 
