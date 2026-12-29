@@ -18,7 +18,7 @@ FROM ubuntu:24.04 AS web-base
     # lags behind the index gives for a while: try again on a fresh index
     RUN for attempt in 1 2 3 4 5; do \
             apt-get update && \
-            apt-get install -y ca-certificates curl gnupg wget zip brotli bzip2 && \
+            apt-get install -y ca-certificates curl gnupg libatomic1 wget zip brotli bzip2 && \
             npm install -g grunt-cli && \
             break; \
             [ "$attempt" -lt 5 ] || exit 1; \
