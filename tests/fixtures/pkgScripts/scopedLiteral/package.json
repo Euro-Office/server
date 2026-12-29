@@ -1,9 +1,0 @@
-{
-  "name": "scoped-literal-fixture",
-  "version": "1.0.0",
-  "pkg": {
-    "scripts": [
-      "./sources/@scope/pkg/index.js"
-    ]
-  }
-}
