@@ -5197,7 +5197,7 @@ function* commandHandle(ctx, params, req, output) {
  *     CommandSaved:
  *       type: object
  *       description: Reports the result of processing a save callback. A `status` other than `"1"` marks the save as failed.
- *       required: [c, key]
+ *       required: [c, key, status]
  *       properties:
  *         c:
  *           type: string
@@ -5216,7 +5216,7 @@ function* commandHandle(ctx, params, req, output) {
  *           description: Logged only.
  *     CommandForcesave:
  *       type: object
- *       description: Saves the document while editing continues; the result arrives as callback status 6. Returns error 4 if there are no changes since the last save. While a participant edits an encrypted document or the server is shutting down, nothing is saved but the error is still 0.
+ *       description: Saves the document while editing continues; the result arrives as callback status 6. Returns error 4 if there are no changes since the last save, no callback URL is stored or a force save is already running. While a participant edits an encrypted document or the server is shutting down, nothing is saved but the error is still 0.
  *       required: [c, key]
  *       properties:
  *         c:
@@ -5233,7 +5233,7 @@ function* commandHandle(ctx, params, req, output) {
  *     CommandMeta:
  *       type: object
  *       description: Sends new metadata to all connected editors.
- *       required: [c, key]
+ *       required: [c, key, meta]
  *       properties:
  *         c:
  *           type: string

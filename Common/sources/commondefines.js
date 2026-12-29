@@ -941,6 +941,9 @@ TaskQueueData.prototype = {
  *           description: >-
  *             The integrator must answer `{"error": 0}`. Any other answer means the save was not accepted:
  *             for status 2 the document is kept as a forgotten file, for status 1 and 4 the editors get a warning.
+ *             Status 3 after a failed save is different: `{"error": 0}` deletes the stored changes, so send it only
+ *             if losing them is acceptable. Any other answer keeps the changes, or a forgotten file if the save
+ *             produced a partial document.
  *           content:
  *             application/json:
  *               schema:
@@ -1468,7 +1471,7 @@ const c_oAscUserAction = {
  *         - const: 3
  *           description: Internal error (UnknownError).
  *         - const: 4
- *           description: The `forcesave` command found no changes since the last save (NotModified).
+ *           description: The `forcesave` command found no changes since the last save, no stored callback URL, or a force save already running (NotModified).
  *         - const: 5
  *           description: Unknown `c`, or `meta` without a `meta` object (UnknownCommand).
  *         - const: 6

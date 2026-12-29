@@ -491,7 +491,7 @@ function convertRequest(req, res, isJson) {
  *         Without `key` the server creates one (prefix `conv_`) that the response does not include.
  *         Parameters are read from the JSON body, or from the query string if the body is not valid JSON.
  *         With `async: true` and a `key` the call returns at once and has to be repeated with the same
- *         parameters until `endConvert` is true; otherwise it waits until the conversion ends or times out.
+ *         parameters until `endConvert` is true or the reply has an `error`; otherwise it waits until the conversion ends or times out.
  *         Without `key`, `async` is ignored.
  *         The response is XML (sent as `text/xml`) instead of JSON if the `Accept` header prefers
  *         `application/xml`; `Accept: text/xml` does not switch.
@@ -787,7 +787,7 @@ function convertRequestXml(req, res) {
  *           text/plain:
  *             schema:
  *               type: string
- *               description: The script itself. Parameters then come from the query string.
+ *               description: The script itself. Parameters then come from the query string, or only from the token if one is sent and `services.CoAuthoring.server.tokenRequiredParams` is true (default).
  *       responses:
  *         '200':
  *           description: Run state or error. Errors are also returned with HTTP 200.
