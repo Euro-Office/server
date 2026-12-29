@@ -72,6 +72,7 @@ const infoRouter = require('./routes/info');
 const metaRouter = require('./routes/meta');
 const baseUrlHandler = require('./routes/baseurl');
 const {createCheckEnable} = require('./middleware/checkEnable');
+const {isDocbuilderEnabled} = require('./docbuilderEnable');
 const ms = require('ms');
 const aiProxyHandler = require('./ai/aiProxyHandler');
 const runtimeConfigManager = require('./../../Common/sources/runtimeConfigManager');
@@ -80,7 +81,6 @@ const {startHttpServer} = require('./serverStartup');
 
 const cfgWopiEnable = config.get('wopi.enable');
 const cfgWopiDummyEnable = config.get('wopi.dummy.enable');
-const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilderEnable');
 const cfgConvertServiceEnable = config.get('services.CoAuthoring.server.convertServiceEnable');
 const cfgHtmlTemplate = config.get('wopi.htmlTemplate');
 const cfgTokenEnableBrowser = config.get('services.CoAuthoring.token.enable.browser');
@@ -261,9 +261,7 @@ docsCoServer.install(server, app, startupError => {
   const urleEcodedParser = bodyParser.urlencoded({extended: false});
   const forms = multer();
 
-  const checkDocbuilderEnable = createCheckEnable('checkDocbuilderEnable', 403, ctx =>
-    ctx.getCfg('services.CoAuthoring.server.docbuilderEnable', cfgDocbuilderEnable)
-  );
+  const checkDocbuilderEnable = createCheckEnable('checkDocbuilderEnable', 403, isDocbuilderEnabled);
   const checkConvertServiceEnable = createCheckEnable('checkConvertServiceEnable', 403, ctx =>
     ctx.getCfg('services.CoAuthoring.server.convertServiceEnable', cfgConvertServiceEnable)
   );

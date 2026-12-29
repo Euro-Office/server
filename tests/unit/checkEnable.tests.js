@@ -158,7 +158,7 @@ describe('createCheckEnable gate', () => {
     const serverSource = fs.readFileSync(path.resolve(__dirname, '../../DocService/sources/server.js'), 'utf8');
 
     expect(serverSource).toMatch(/require\('\.\/middleware\/checkEnable'\)/);
-    expect(serverSource).toMatch(/ctx\.getCfg\('services\.CoAuthoring\.server\.docbuilderEnable', cfgDocbuilderEnable\)/);
+    expect(serverSource).toMatch(/createCheckEnable\('checkDocbuilderEnable', 403, isDocbuilderEnabled\)/);
     expect(serverSource).toMatch(/ctx\.getCfg\('services\.CoAuthoring\.server\.convertServiceEnable', cfgConvertServiceEnable\)/);
     expect(serverSource).toMatch(/app\.post\('\/docbuilder', checkDocbuilderEnable, utils\.checkClientIp, rawFileParser/);
     expect(serverSource).toMatch(/app\.get\('\/ConvertService\.ashx', checkConvertServiceEnable, utils\.checkClientIp, rawFileParser/);
