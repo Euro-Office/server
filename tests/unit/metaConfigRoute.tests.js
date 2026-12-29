@@ -79,7 +79,7 @@ afterEach(() => {
 });
 
 describe('GET /meta/config', () => {
-  test('advertises every url with the default config', async () => {
+  test('advertises every url except docbuilder with the default config', async () => {
     mockCfg({});
 
     const body = await (await fetch(configEndpoint)).json();
@@ -87,9 +87,17 @@ describe('GET /meta/config', () => {
     expect(body.urls).toMatchObject({
       api: '/web-apps/apps/api/documents/api.js',
       command: '/command',
-      converter: '/converter',
-      docbuilder: '/docbuilder'
+      converter: '/converter'
     });
+    expect(body.urls).not.toHaveProperty('docbuilder');
+  });
+
+  test('advertises the docbuilder url when docbuilder is enabled', async () => {
+    mockCfg({[DOCBUILDER_KEY]: true});
+
+    const body = await (await fetch(configEndpoint)).json();
+
+    expect(body.urls).toMatchObject({converter: '/converter', docbuilder: '/docbuilder'});
   });
 
   test('drops the urls of both APIs when they are disabled', async () => {
@@ -115,7 +123,7 @@ describe('GET /meta/config', () => {
   });
 
   test('drops only the converter urls when only the convert service is disabled', async () => {
-    mockCfg({[CONVERT_KEY]: false});
+    mockCfg({[DOCBUILDER_KEY]: true, [CONVERT_KEY]: false});
 
     const body = await (await fetch(configEndpoint)).json();
 

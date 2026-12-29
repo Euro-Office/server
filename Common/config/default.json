@@ -352,7 +352,7 @@
         "downloadFileAllowExt": ["pdf", "xlsx"],
         "tokenRequiredParams": true,
         "forceSaveUsingButtonWithoutChanges": false,
-        "docbuilderEnable": true,
+        "docbuilderEnable": false,
         "convertServiceEnable": true
       },
       "requestDefaults": {
