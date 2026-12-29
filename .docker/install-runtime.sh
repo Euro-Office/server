@@ -12,6 +12,8 @@ for d in Common DocService FileConverter Metrics AdminPanel/server; do
   mkdir -p "$dest/$d"
   cp -a "$d/package.json" "$d/sources" "$d/node_modules" "$dest/$d/"
 done
+# Native addons for the Bare runtime, with builds for Android, iOS and others. Node never loads them.
+find "$dest" -type d -path '*/node_modules/bare-*/prebuilds' -prune -exec rm -rf {} +
 cp -a DocService/docservice "$dest/DocService/"
 cp -a FileConverter/converter "$dest/FileConverter/"
 cp -a Metrics/metrics "$dest/Metrics/"
