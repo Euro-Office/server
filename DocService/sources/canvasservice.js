@@ -2485,7 +2485,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
           //CONVERT_CORRUPTED: x2t applied only a part of the changes. Keep the output under its own name,
           //so the next open does not load it as the document and a close without edits does not save it
           ctx.logger.warn('storeForgotten: partial=%s statusInfo=%d', isErrorCorrupted, statusInfo);
-          const forgottenBaseName = isErrorCorrupted ? utils.getForgottenPartialName(tenForgottenFilesName) : tenForgottenFilesName;
+          const forgottenBaseName = isErrorCorrupted
+            ? `${utils.getForgottenPartialName(tenForgottenFilesName)}-${crypto.randomBytes(16).toString('hex')}`
+            : tenForgottenFilesName;
           const forgottenName = forgottenBaseName + pathModule.extname(cmd.getOutputPath());
           const copyForgottenFile = () => storage.copyObject(ctx, savePathDoc, docId + '/' + forgottenName, undefined, tenForgottenFiles);
           // The row is SaveVersion again, so an open may start a new session.

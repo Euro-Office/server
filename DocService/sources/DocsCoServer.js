@@ -4822,7 +4822,9 @@ function* findForgottenFile(ctx, docId) {
   const tenForgottenFiles = ctx.getCfg('services.CoAuthoring.server.forgottenfiles', cfgForgottenFiles);
   const tenForgottenFilesName = ctx.getCfg('services.CoAuthoring.server.forgottenfilesname', cfgForgottenFilesName);
 
-  const forgottenList = yield storage.listObjects(ctx, docId, tenForgottenFiles);
+  // Storage can list a prefix match for another document and need not return the same order on delete.
+  const files = yield storage.listObjects(ctx, docId, tenForgottenFiles);
+  const forgottenList = files.filter(file => pathModule.dirname(file) === docId).sort();
   //the partial output of a CONVERT_CORRUPTED save is returned only if there is no regular forgotten file
   return (
     forgottenList.find(forgotten => tenForgottenFilesName === pathModule.basename(forgotten, pathModule.extname(forgotten))) ||
@@ -4968,7 +4970,7 @@ function* commandHandle(ctx, params, req, output) {
         break;
       }
 
-      yield storage.deletePath(ctx, docId, tenForgottenFiles);
+      yield storage.deleteObject(ctx, forgottenFile, tenForgottenFiles);
       break;
     }
     case 'getForgottenList': {

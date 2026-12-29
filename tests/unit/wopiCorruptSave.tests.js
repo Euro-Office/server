@@ -81,6 +81,7 @@ const outputPath = `${docId}-save/output.docx`;
 const forgottenDir = config.get('services.CoAuthoring.server.forgottenfiles');
 const forgottenFile = `${docId}/${config.get('services.CoAuthoring.server.forgottenfilesname')}.docx`;
 const forgottenPartialFile = `${docId}/${utils.getForgottenPartialName(config.get('services.CoAuthoring.server.forgottenfilesname'))}.docx`;
+const newPartialFile = expect.stringMatching(/^document-id\/output-partial-[0-9a-f]{32}\.docx$/);
 const wopiParams = {userAuth: {wopiSrc: 'https://host.test/wopi/files/1', access_token: 'fixture-token'}};
 let updatedTasks;
 
@@ -204,7 +205,7 @@ describe('WOPI converter-error save callbacks', () => {
       expect(updatedTasks.map(task => task.status)).toEqual([commonDefines.FileStatus.UpdateVersion, commonDefines.FileStatus.SaveVersion]);
       // The partial output is kept under its own name, so open and close do not treat it as the document.
       expect(storage.copyObject).toHaveBeenCalledTimes(1);
-      expect(storage.copyObject).toHaveBeenCalledWith(ctx, outputPath, forgottenPartialFile, undefined, forgottenDir);
+      expect(storage.copyObject).toHaveBeenCalledWith(ctx, outputPath, newPartialFile, undefined, forgottenDir);
       // The cleanup keeps the changes and the forgotten files (deleteChanges is false).
       expect(docsCoServer.cleanDocumentOnExitPromise).toHaveBeenCalledTimes(1);
       expect(docsCoServer.cleanDocumentOnExitPromise.mock.calls[0].slice(0, 3)).toEqual([ctx, docId, false]);
@@ -263,6 +264,19 @@ describe('WOPI converter-error save callbacks', () => {
 });
 
 describe('forgotten files after a final save that did not reach the host', () => {
+  test('keeps both partial outputs after two corrupted final saves of the same document', async () => {
+    for (const saveKey of ['_123', '_456']) {
+      const {ctx, cmd} = createSave({status: constants.CONVERT_CORRUPTED});
+      cmd.setSaveKey(saveKey);
+      await commandSfcCallback(ctx, cmd, false);
+    }
+
+    const destinations = storage.copyObject.mock.calls.map(call => call[2]);
+    expect(destinations).toHaveLength(2);
+    expect(destinations[0]).not.toBe(destinations[1]);
+    expect(utils.getForgottenRegular(destinations, config.get('services.CoAuthoring.server.forgottenfilesname'))).toEqual([]);
+  });
+
   test('keeps the regular forgotten name when the WOPI write fails without a converter error', async () => {
     const {ctx, cmd} = createSave();
     wopiClient.putFile.mockResolvedValue(undefined);
@@ -275,7 +289,7 @@ describe('forgotten files after a final save that did not reach the host', () =>
   });
 
   test.each([
-    ['partial', constants.CONVERT_CORRUPTED, forgottenPartialFile],
+    ['partial', constants.CONVERT_CORRUPTED, newPartialFile],
     ['regular', constants.NO_ERROR, forgottenFile]
   ])('stores the non-WOPI output under the %s name when the callback is rejected', async (_name, status, expectedFile) => {
     const {ctx, cmd} = createSave({status});
