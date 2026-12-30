@@ -75,7 +75,7 @@
         "transportType": ["email"],
         "template": {
           "title": "%s Docs license expiration warning",
-          "body": "Attention! Your license expired on %s.\nYou are no longer entitled to receive personal technical support and install new Docs versions released after this date.\nPlease contact sales@onlyoffice.com to discuss license renewal."
+          "body": "Attention! Your license expired on %s.\nYou are no longer entitled to receive personal technical support and install new Docs versions released after this date."
         },
         "policies": {
           "repeatInterval": "1d"
@@ -352,7 +352,7 @@
         "downloadFileAllowExt": ["pdf", "xlsx"],
         "tokenRequiredParams": true,
         "forceSaveUsingButtonWithoutChanges": false,
-        "docbuilderEnable": true,
+        "docbuilderEnable": false,
         "convertServiceEnable": true
       },
       "requestDefaults": {

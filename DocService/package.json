@@ -56,5 +56,9 @@
       "node_modules/sharp/build/Release/*",
       "node_modules/sharp/vendor/**/*"
     ]
+  },
+  "engines": {
+    "node": ">=26",
+    "npm": ">=11"
   }
 }

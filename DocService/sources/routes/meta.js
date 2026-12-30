@@ -46,11 +46,11 @@ const path = require('path');
 const apicache = require('apicache');
 const config = require('config');
 const operationContext = require('../../../Common/sources/operationContext');
+const {isDocbuilderEnabled} = require('../docbuilderEnable');
 
 const router = express.Router();
 
 const cfgDocumentFormatsFile = config.get('services.CoAuthoring.server.documentFormatsFile');
-const cfgDocbuilderEnable = config.get('services.CoAuthoring.server.docbuilderEnable');
 const cfgConvertServiceEnable = config.get('services.CoAuthoring.server.convertServiceEnable');
 
 const LOCALE_SUBDIR = path.join('apps', 'documenteditor', 'main', 'locale');
@@ -113,7 +113,7 @@ router.get('/config', async (req, res) => {
     const langs = webAppsPath ? await getSupportedLocales(ctx, webAppsPath) : [];
 
     const convertServiceEnabled = !!ctx.getCfg('services.CoAuthoring.server.convertServiceEnable', cfgConvertServiceEnable);
-    const docbuilderEnabled = !!ctx.getCfg('services.CoAuthoring.server.docbuilderEnable', cfgDocbuilderEnable);
+    const docbuilderEnabled = isDocbuilderEnabled(ctx);
 
     const clientConfig = {
       authorization: {

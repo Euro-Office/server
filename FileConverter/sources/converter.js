@@ -583,7 +583,10 @@ function* downloadFile(ctx, uri, fileFrom, withAuthorization, isInJwtToken, opt_
   return res;
 }
 function* downloadFileFromStorage(ctx, strPath, dir, opt_specialDir) {
-  const list = yield storage.listObjects(ctx, strPath, opt_specialDir);
+  // S3 and Azure list by key prefix, so "docId" also matches "docId_<n>/" (earlier saves) and any docId that starts the same.
+  // Keep only the files inside strPath/, as storage-fs does.
+  const dirPrefix = strPath + '/';
+  const list = (yield storage.listObjects(ctx, strPath, opt_specialDir)).filter(file => file.startsWith(dirPrefix));
   ctx.logger.debug('downloadFileFromStorage list %s', list.toString());
   //create dirs
   const dirsToCreate = [];
@@ -1065,7 +1068,7 @@ function getProcessError(childRes, isTimeout) {
 /**
  * Logs the result of one x2t or docbuilder run. Major failures are logged as errors with a REPORT context for error reporters.
  */
-function logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, isRetry) {
+function logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, isRetry, recovered) {
   const error = getProcessError(childRes, isTimeout);
   const {status, signal, code} = childRes;
   if (constants.NO_ERROR === error || -1 !== exitCodesMinorError.indexOf(error)) {
@@ -1087,7 +1090,8 @@ function logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, 
       'converter.spawnError': spawnError,
       'converter.formatFrom': formatChecker.getStringFromFormat(formatFrom),
       'converter.formatTo': formatChecker.getStringFromFormat(dataConvert.formatTo),
-      'converter.retry': isRetry ? 'ooxml' : null
+      'converter.retry': isRetry ? 'ooxml' : null,
+      'converter.recovered': recovered
     },
     fingerprint: [`binary:${binary}`, `exitCode:${status}`, `signal:${signal}`, `error:${error}`, `spawnError:${spawnError}`]
   });
@@ -1312,7 +1316,8 @@ function* ExecuteTask(ctx, task) {
   } else if (cmd.getForgotten()) {
     yield* downloadFileFromStorage(ctx, cmd.getForgotten(), tempDirs.source, tenForgottenFiles);
     ctx.logger.debug('downloadFileFromStorage complete');
-    const list = yield utils.listObjects(tempDirs.source, false);
+    //the partial output of a CONVERT_CORRUPTED save can be stored next to the forgotten file. It is not the document to open
+    const list = utils.getForgottenRegular(yield utils.listObjects(tempDirs.source, false), tenForgottenFilesName);
     if (list.length > 0) {
       dataConvert.fileFrom = list[0];
       //store indicator file to determine if opening was from the forgotten file
@@ -1336,7 +1341,6 @@ function* ExecuteTask(ctx, task) {
   let isTimeout = false;
   if (constants.NO_ERROR === error) {
     ({childRes, isTimeout} = yield* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, getTaskTime, task, isInJwtToken));
-    logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, false);
     const canRollback =
       childRes &&
       0 !== childRes.status &&
@@ -1351,12 +1355,18 @@ function* ExecuteTask(ctx, task) {
         'rollback to save changes to ooxml. See assemblyFormatAsOrigin param. formatTo=%s',
         formatChecker.getStringFromFormat(dataConvert.formatTo)
       );
+      const firstResult = childRes;
+      const firstFormat = {fileFrom: dataConvert.fileFrom, formatTo: dataConvert.formatTo};
       const extOld = path.extname(dataConvert.fileTo);
       const extNew = '.' + formatChecker.getStringFromFormat(constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML);
       dataConvert.formatTo = constants.AVS_OFFICESTUDIO_FILE_OTHER_OOXML;
       dataConvert.fileTo = dataConvert.fileTo.slice(0, -extOld.length) + extNew;
       ({childRes, isTimeout} = yield* spawnProcess(ctx, builderParams, tempDirs, dataConvert, authorProps, getTaskTime, task, isInJwtToken));
+      const recovered = getProcessError(childRes, isTimeout) === constants.NO_ERROR;
+      logProcessResult(ctx, firstResult, false, builderParams, firstFormat, false, recovered);
       logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, true);
+    } else {
+      logProcessResult(ctx, childRes, isTimeout, builderParams, dataConvert, false);
     }
     if (clientStatsD) {
       clientStatsD.timing('conv.spawnSync', new Date() - curDate);
@@ -1491,3 +1501,4 @@ exports.run = run;
 exports.ExecuteTask = ExecuteTask;
 //for tests
 exports.spawnProcess = spawnProcess;
+exports.downloadFileFromStorage = downloadFileFromStorage;

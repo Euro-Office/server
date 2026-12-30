@@ -9,7 +9,7 @@ on:
     paths:
       - '**.js'
       - '**/package.json'
-      - '**/npm-shrinkwrap.json'
+      - '**/package-lock.json'
       - '.github/workflows/unitTests.yml'
       - '!tests/integration/**'
       - 'tests/integration/rabbitmq/**'
@@ -40,10 +40,10 @@ jobs:
           node-version: '26'
           cache: 'npm'
           cache-dependency-path: |
-            ./npm-shrinkwrap.json
-            ./Common/npm-shrinkwrap.json
-            ./DocService/npm-shrinkwrap.json
-            ./FileConverter/npm-shrinkwrap.json
+            ./package-lock.json
+            ./Common/package-lock.json
+            ./DocService/package-lock.json
+            ./FileConverter/package-lock.json
 
       - name: Install modules
         run: |
