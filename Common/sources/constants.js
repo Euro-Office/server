@@ -337,7 +337,12 @@ exports.JWT_CLAIM_OPERATION = 'operation';
 // the operation claim of the tokens Document Server signs for its own outgoing requests; reserved, so no inbound sink accepts a token that carries one
 exports.JWT_OUTBOUND_OPERATION_DOWNLOAD = 'download';
 exports.JWT_OUTBOUND_OPERATION_CALLBACK = 'callback';
-exports.JWT_OUTBOUND_OPERATIONS = [exports.JWT_OUTBOUND_OPERATION_DOWNLOAD, exports.JWT_OUTBOUND_OPERATION_CALLBACK];
+exports.JWT_OUTBOUND_OPERATION_AI = 'ai';
+exports.JWT_OUTBOUND_OPERATIONS = [
+  exports.JWT_OUTBOUND_OPERATION_DOWNLOAD,
+  exports.JWT_OUTBOUND_OPERATION_CALLBACK,
+  exports.JWT_OUTBOUND_OPERATION_AI
+];
 
 exports.DROP_CODE = 4007;
 exports.DROP_REASON = 'drop';

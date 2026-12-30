@@ -43,6 +43,9 @@ const express = require('express');
 const {Readable} = require('stream');
 const operationContext = require('../../Common/sources/operationContext');
 const utils = require('../../Common/sources/utils');
+const constants = require('../../Common/sources/constants');
+const tenantManager = require('../../Common/sources/tenantManager');
+const jwtLib = require('../../DocService/node_modules/jsonwebtoken');
 const docsCoServer = require('../../DocService/sources/DocsCoServer');
 const aiProxyHandler = require('../../DocService/sources/ai/aiProxyHandler');
 
@@ -246,6 +249,34 @@ describe('aiProxyHandler proxyRequest (matched provider)', () => {
     expect(res.status).toBe(200);
     const args = httpSpy.mock.calls[0];
     expect(args[2]).toBe('https://egress.internal:9443/api/x');
+  });
+
+  test('proxy with outbox tokens on signs the request for the ai operation', async () => {
+    const outboxSecret = 'ai-proxy-outbox-test-secret';
+    mockContext({
+      aiSettings: {providers: {p1: {url: 'https://api.example.com', key: 'sk-server'}}},
+      'aiSettings.proxy': 'https://egress.internal',
+      'aiSettings.allowBrowserProxy': false,
+      'services.CoAuthoring.token.enable.request.outbox': true,
+      'services.CoAuthoring.token.outbox.header': 'X-Outbox-Token',
+      'services.CoAuthoring.token.outbox.prefix': 'Bearer '
+    });
+    jest
+      .spyOn(docsCoServer, 'checkJwtHeader')
+      .mockResolvedValue({decoded: {document: {key: 'doc'}, editorConfig: {user: {id: 'user', name: 'User Name'}}}});
+    jest.spyOn(tenantManager, 'getTenantLicense').mockResolvedValue([{customerId: 'customer'}]);
+    jest.spyOn(tenantManager, 'getTenantSecret').mockResolvedValue(outboxSecret);
+    const httpSpy = jest.spyOn(utils, 'httpRequest').mockResolvedValue({
+      response: {status: 200, headers: {'content-type': 'application/json'}},
+      stream: Readable.from(['{"ok":true}'])
+    });
+    const res = await postJson('/ai-proxy', {target: 'https://api.example.com/v1/chat', method: 'POST', headers: {}, data: '{}'});
+    expect(res.status).toBe(200);
+    const header = httpSpy.mock.calls[0][3]['X-Outbox-Token'];
+    expect(header.startsWith('Bearer ')).toBe(true);
+    const decoded = jwtLib.verify(header.substring('Bearer '.length), outboxSecret);
+    expect(decoded.operation).toBe(constants.JWT_OUTBOUND_OPERATION_AI);
+    expect(decoded.payload).toEqual({key: 'doc', user: {id: 'user', name: 'User Name', customerId: 'customer'}});
   });
 
   test('matched path rejects forbidden method TRACE with 400', async () => {

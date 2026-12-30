@@ -1329,6 +1329,7 @@ describe('outbound tokens carry their operation', () => {
   const OUTBOX_SECRET = 'outbound-operation-test-secret';
   const DOWNLOAD = constants.JWT_OUTBOUND_OPERATION_DOWNLOAD;
   const CALLBACK = constants.JWT_OUTBOUND_OPERATION_CALLBACK;
+  const AI = constants.JWT_OUTBOUND_OPERATION_AI;
   const signAndDecode = (operation, payload, inBody) =>
     jwtLib.verify(utils.fillJwtForRequest(signCtx, operation, payload, OUTBOX_SECRET, inBody), OUTBOX_SECRET);
   // every purpose label, so a sink added later is covered without touching this test
@@ -1339,7 +1340,8 @@ describe('outbound tokens carry their operation', () => {
   const OUTBOUND_SHAPES = [
     ['download fetch', DOWNLOAD, {url: 'http://storage/in.docx'}, false],
     ['callback header', CALLBACK, {key: 'k', status: 2, url: 'http://ds/cache/out.docx', users: ['u']}, false],
-    ['callback body', CALLBACK, {key: 'k', status: 4, users: ['u']}, true]
+    ['callback body', CALLBACK, {key: 'k', status: 4, users: ['u']}, true],
+    ['ai proxy header', AI, {key: 'k', user: {id: 'u', name: 'n', customerId: 'c'}}, false]
   ];
   function gateCtx(mode) {
     const warn = [];
@@ -1388,7 +1390,7 @@ describe('outbound tokens carry their operation', () => {
     }
   });
   test('the outbound values are not part of the inbound vocabulary', () => {
-    expect(constants.JWT_OUTBOUND_OPERATIONS).toEqual([DOWNLOAD, CALLBACK]);
+    expect(constants.JWT_OUTBOUND_OPERATIONS).toEqual([DOWNLOAD, CALLBACK, AI]);
     for (const value of constants.JWT_OUTBOUND_OPERATIONS) {
       expect([constants.JWT_PURPOSE_CONVERTER, constants.JWT_PURPOSE_DOCBUILDER, constants.JWT_PURPOSE_COMMAND]).not.toContain(value);
     }
