@@ -107,6 +107,17 @@ describe('RabbitMQ channel closed by the broker', () => {
     }
   );
 
+  test('a consumer cancellation while the connection is closing does not throw', async () => {
+    await initAll();
+    const source = queue.channelConvertTaskReceive;
+    source.close = jest.fn(() => {
+      throw new Error('Connection closing');
+    });
+
+    expect(() => broker.consumers.get(source)(null)).not.toThrow();
+    expect(source.close).toHaveBeenCalledTimes(1);
+  });
+
   test('a cancellation on a replaced channel leaves the new consumer alone', async () => {
     await initAll();
     const old = queue.channelConvertResponseReceive;
