@@ -5,15 +5,21 @@
 # ==============================================================================
 
 #### BASE ####
+# The node binary built with here is also the one shipped to run the services.
+FROM node:26.13.1-bookworm-slim AS node
+
 FROM ubuntu:24.04 AS web-base
+    COPY --from=node /usr/local/bin/node /usr/local/bin/
+    COPY --from=node /usr/local/lib/node_modules /usr/local/lib/node_modules
+    COPY --from=node /usr/local/LICENSE /usr/local/share/node/LICENSE
+    RUN ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm && \
+        ln -s ../lib/node_modules/npm/bin/npx-cli.js /usr/local/bin/npx
     # apt doesn't retry a 404 or a size mismatch, which a mirror server that
     # lags behind the index gives for a while: try again on a fresh index
     RUN for attempt in 1 2 3 4 5; do \
             apt-get update && \
-            apt-get install -y ca-certificates curl gnupg wget zip brotli bzip2 && \
-            curl -fsSL https://deb.nodesource.com/setup_26.x | bash - && \
-            apt-get install -y nodejs && \
-            npm install -g @yao-pkg/pkg@6.24.0 grunt-cli && \
+            apt-get install -y ca-certificates curl gnupg libatomic1 wget zip brotli bzip2 && \
+            npm install -g grunt-cli && \
             break; \
             [ "$attempt" -lt 5 ] || exit 1; \
             sleep 60; \
@@ -26,7 +32,6 @@ FROM web-base AS server
     ARG PRODUCT_VERSION
     ARG COMPANY_NAME
     ARG BUILD_ROOT
-    ARG TARGETARCH
     ARG PRODUCT_NAME
 
     ARG BRANDING_DIR
@@ -34,26 +39,26 @@ FROM web-base AS server
     ENV PRODUCT_VERSION=${PRODUCT_VERSION}
 
     COPY server/Common/package.json server/Common/package-lock.json /server/Common/
-    RUN --mount=type=cache,target=/root/.npm cd /server/Common && npm ci
+    RUN --mount=type=cache,target=/root/.npm cd /server/Common && npm ci --omit=dev
 
     COPY server/DocService/package.json server/DocService/package-lock.json /server/DocService/
     # sharp's install script downloads libvips by itself, without the retries
     # npm has for the registry
     RUN --mount=type=cache,target=/root/.npm cd /server/DocService && \
         for attempt in 1 2 3; do \
-            npm ci && break; \
+            npm ci --omit=dev && break; \
             [ "$attempt" -lt 3 ] || exit 1; \
             sleep 30; \
         done
 
     COPY server/FileConverter/package.json server/FileConverter/package-lock.json /server/FileConverter/
-    RUN --mount=type=cache,target=/root/.npm cd /server/FileConverter && npm ci
+    RUN --mount=type=cache,target=/root/.npm cd /server/FileConverter && npm ci --omit=dev
 
     COPY server/Metrics/package.json server/Metrics/package-lock.json /server/Metrics/
-    RUN --mount=type=cache,target=/root/.npm cd /server/Metrics && npm ci
+    RUN --mount=type=cache,target=/root/.npm cd /server/Metrics && npm ci --omit=dev
 
     COPY server/AdminPanel/server/package*.json /server/AdminPanel/server/
-    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/server && npm ci
+    RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/server && npm ci --omit=dev
 
     COPY server/AdminPanel/client/package*.json /server/AdminPanel/client/
     RUN --mount=type=cache,target=/root/.npm cd /server/AdminPanel/client && npm ci
@@ -65,20 +70,11 @@ FROM web-base AS server
 
     ENV BUILD_ROOT=${BUILD_ROOT}
 
-    # Fail before pkg silently drops a module whose pkg.scripts entry matches no file.
-    RUN cd /server && npm run check:pkg-scripts
-
-    RUN TARGETARCH_PKG=$(echo "$TARGETARCH" | sed 's/amd64/x64/') && \
-        cd /server/Common && \
+    RUN cd /server/Common && \
         sed "s|\(const buildVersion = \).*|\1'${PRODUCT_VERSION}';|" -i sources/commondefines.js && \
-        cd /server/DocService && \
-        pkg . -t linux-"$TARGETARCH_PKG" --options max_old_space_size=4096 -o "${BUILD_ROOT}/docservice" && \
-        cd /server/FileConverter && \
-        pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/fileconverter" && \
-        cd /server/Metrics && \
-        pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/metrics" && \
-        cd /server/AdminPanel/server && \
-        pkg . -t linux-"$TARGETARCH_PKG" -o "${BUILD_ROOT}/adminpanel"
+        /server/.docker/install-runtime.sh "${BUILD_ROOT}/server" && \
+        mkdir -p "${BUILD_ROOT}/server/license" && \
+        cp /usr/local/share/node/LICENSE "${BUILD_ROOT}/server/license/NodeJS.license"
 
     # Licence list and texts of the npm packages bundled above, from the installed packages
     RUN node /server/3d-party-lic-report/npm-licences.js "${BUILD_ROOT}/licenses" \
