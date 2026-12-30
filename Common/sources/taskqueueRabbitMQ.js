@@ -73,9 +73,11 @@ function initRabbit(taskqueue, isAddTask, isAddResponse, isAddTaskReceive, isAdd
     // amqplib delivers null on basic.cancel. Close just this channel so its
     // close handler declares the queue and registers the consumer again.
     function closeCancelledConsumer(field, channel) {
-      if (isConnectionInUse() && isLiveChannel(taskqueue, field, channel)) {
-        operationContext.global.logger.warn('[AMQP] consumer cancelled on %s', field);
-        channel.close();
+      if (isConnectionInUse()) {
+        settleOnChannel(taskqueue, field, channel, () => {
+          operationContext.global.logger.warn('[AMQP] consumer cancelled on %s', field);
+          channel.close();
+        });
       }
     }
     try {
@@ -363,7 +365,7 @@ function closeForReconnect(conn) {
 function isLiveChannel(taskqueue, field, channel) {
   return null != channel && !channel.isClosed && channel === taskqueue[field];
 }
-// Settles a delivery on the channel that delivered it, if that channel is live.
+// Run a delivery or cancellation callback only on its original live channel.
 // After closeForReconnect, amqplib throws 'Connection closing' on every send
 // until the broker confirms the close, and only then emits 'close' on the
 // channels, so a channel can look live and still throw.  The broker requeues
@@ -376,7 +378,7 @@ function settleOnChannel(taskqueue, field, channel, settle) {
   try {
     settle();
   } catch (err) {
-    operationContext.global.logger.warn('[AMQP] channel %s: delivery not settled, the broker requeues it: %s', field, err?.message);
+    operationContext.global.logger.warn('[AMQP] channel %s: channel operation failed: %s', field, err?.message);
   }
 }
 // How long a publish with opt_waitForChannel waits for its channel to be
