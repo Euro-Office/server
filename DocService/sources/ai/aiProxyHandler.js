@@ -334,7 +334,7 @@ async function proxyRequest(req, res) {
         };
 
         const secret = await tenantManager.getTenantSecret(ctx, commonDefines.c_oAscSecretType.Outbox);
-        const auth = utils.fillJwtForRequest(ctx, dataObject, secret, false);
+        const auth = utils.fillJwtForRequest(ctx, constants.JWT_OUTBOUND_OPERATION_AI, dataObject, secret, false);
         headers[tenTokenOutboxHeader] = tenTokenOutboxPrefix + auth;
       }
       // Route through the proxy: protocol, hostname and port come from the proxy; set port explicitly so a default-port proxy does not inherit the provider port.
