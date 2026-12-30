@@ -2930,6 +2930,53 @@ describe('final-save retries converge', () => {
       expect(host.unlockRequests[0].uri).toBe(`${wopiSrc}?access_token=${token}`);
     });
 
+    test('also when a forced save already delivered every edit', async () => {
+      const host = fakeWopiHost();
+      row.status = Ok;
+      row.status_info = constants.NO_ERROR;
+      const forcesave = new commonDefines.CForceSaveData({type: commonDefines.c_oAscForceSaveTypes.Timeout, time: now});
+      await deliver(queued({c: 'sfcm', forcesave}));
+      expect(host.puts).toBe(1);
+      expect(host.unlocks).toBe(0);
+
+      docsCoServer.editorData.getForceSave.mockResolvedValue({time: now, ended: true});
+      row.status = SaveVersion;
+      row.status_info = 12;
+      await deliver(corrupted());
+
+      expect(host.puts).toBe(1);
+      expect(saveStatuses(host)).toEqual(['corrupted']);
+    });
+
+    test.each(['before', 'after'])('and not again once the document is reopened, with a retry left over %s the next save', async retryRuns => {
+      const host = fakeWopiHost();
+      const overrides = () => utils.postRequestPromise.mock.calls.map(([, , {headers}]) => headers['X-WOPI-Override']);
+      storage.deletePath.mockRejectedValueOnce(new Error('cache storage unavailable'));
+      await deliver(corrupted());
+      expect(saveStatuses(host)).toEqual(['corrupted']);
+      expect(delayed).toHaveLength(1);
+
+      // An open took the row over and the host has given out a new lock.
+      row.status = Ok;
+      row.status_info = constants.NO_ERROR;
+      host.locked = true;
+      if ('before' === retryRuns) {
+        expect(await drainRetries()).toBe(1);
+        expect(host.locked).toBe(true);
+      }
+      row.status = SaveVersion;
+      row.status_info = 12;
+      await deliver(queued({savekey: 'next-save'}));
+      if ('after' === retryRuns) {
+        expect(await drainRetries()).toBe(1);
+      }
+
+      expect(overrides()).toEqual(['UNLOCK', 'PUT', 'UNLOCK']);
+      expect(saveStatuses(host)).toEqual(['corrupted', undefined]);
+      expect(delayed).toHaveLength(0);
+      expectCompleted('next-save');
+    });
+
     test('and the save completes when the host refuses that UNLOCK', async () => {
       const host = fakeWopiHost({tokenValid: false});
 
