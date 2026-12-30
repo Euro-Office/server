@@ -107,6 +107,13 @@ let shutdownFlag = false;
 const WOPI_DOC_ID_HASH_DOMAIN = 'wopi/doc-id/v2';
 // Euro-Office extension: marks the UNLOCK after a final save whose output was
 // held back, so that the host can tell the user. Other hosts should ignore it.
+// For a host that reads it:
+// - Say that the last save may be incomplete, not that edits are lost: a
+//   forced save may already have delivered all of them.
+// - Read it after checking the access token but before checking the lock: it can
+//   come with an UNLOCK that gets 409, and retries can repeat it.
+// - A later successful PutFile replaces it.
+// - An UNLOCK without it does not prove that the last save arrived.
 const SAVE_HELD_BACK_HEADERS = {'X-EuroOffice-SaveStatus': 'corrupted'};
 
 //patch mimeDB

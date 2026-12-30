@@ -2519,10 +2519,9 @@ const commandSfcCallback = co.wrap(function* (ctx, cmd, isSfcm, isEncrypted, opt
           callbackUserIndex,
           savedClaimed ? savedClaimId : undefined,
           tracked && row ? (resumeForgottenCleanup ? {...updateMask, status: row.status, statusInfo: row.status_info} : updateMask) : undefined,
-          // Normally the partial output is stored by now; after a takeover from
-          // an older version it can have been handled differently.  The
-          // converter's status travels with the command, so a retry or a
-          // redelivery tells the host too.
+          // The converter's status is part of the queued command, so an UNLOCK that
+          // a retry or redelivery sends from here carries the header too.  The partial
+          // output is stored by now, except perhaps in a save begun by an older version.
           isErrorCorrupted ? {saveHeldBack: true} : undefined
         );
         if (cleanupResult === true) {
