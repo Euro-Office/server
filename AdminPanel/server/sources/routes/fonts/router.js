@@ -13,7 +13,9 @@ const config = require('config');
 const {validateJWT} = require('../../middleware/auth');
 const operationContext = require('../../../../../Common/sources/operationContext');
 const tenantManager = require('../../../../../Common/sources/tenantManager');
+const runtimeConfigManager = require('../../../../../Common/sources/runtimeConfigManager');
 const cookieParser = require('cookie-parser');
+const fontReplacements = require('./replacements');
 
 const router = express.Router();
 router.use(cookieParser());
@@ -112,6 +114,16 @@ const requireSameOrigin = (req, res, next) => {
 function getCustomFontsDir() {
   return path.resolve(EO_ROOT, '..', 'Data', 'custom-fonts');
 }
+
+// The font lists that allfontsgen generates for the editors and the converter. They also tell what
+// became of the administrator's font replacements.
+const ALLFONTS_FILES = [
+  path.resolve(EO_ROOT, 'sdkjs', 'common', 'AllFonts.js'),
+  path.resolve(EO_ROOT, 'server', 'FileConverter', 'bin', 'AllFonts.js')
+];
+
+// runtime.json is read-only, or is not valid JSON and would lose the other settings.
+const NOT_WRITABLE = new Set(['EACCES', 'EPERM', 'EROFS', 'INVALID_CONFIG']);
 
 // Paths to the packaged helper scripts in the ds sudoers allowlist.
 const ALLFONTS_SCRIPT = '/usr/bin/documentserver-generate-allfonts.sh';
@@ -300,6 +312,104 @@ router.post('/regenerate', requireAuth, requireSameOrigin, (req, res) => {
  */
 router.get('/status', requireAuth, (req, res) => {
   res.json(regenStatus);
+});
+
+/**
+ * GET /admin/api/v1/fonts/families
+ * List the installed font families, as of the last regeneration.
+ */
+router.get('/families', requireAuth, (req, res) => {
+  try {
+    res.json({families: fontReplacements.readAllFonts(ALLFONTS_FILES[0])?.families ?? []});
+  } catch (err) {
+    req.ctx.logger.error('fonts families error:', err);
+    res.status(500).json({error: 'Failed to list font families'});
+  }
+});
+
+// The settings of the configuration files, for a list that was written there by hand
+const getBaseReplacements = () => (config.has('fonts.replacements') ? config.get('fonts.replacements') : undefined);
+
+/**
+ * @param {operationContext} ctx
+ * @returns {Promise<Array<{font: string, replacement: string}>>} the list as allfontsgen gets it
+ */
+async function getReplacements(ctx) {
+  return fontReplacements.getList(await runtimeConfigManager.getConfig(ctx), getBaseReplacements());
+}
+
+// One change at a time, so that no other change comes between comparing the revision and saving
+let lastSave = Promise.resolve();
+
+/**
+ * Save the list in runtime.json if it still has the given revision.
+ * @param {operationContext} ctx
+ * @param {string} revision
+ * @param {Array<{font: string, replacement: string}>} list
+ * @returns {Promise<boolean>} false if the list was changed in the meantime
+ */
+function saveReplacements(ctx, revision, list) {
+  const save = lastSave.then(async () => {
+    if (fontReplacements.getRevision(await getReplacements(ctx)) !== revision) return false;
+    await runtimeConfigManager.saveConfig(ctx, {fonts: {replacements: list}});
+    return true;
+  });
+  lastSave = save.catch(() => {});
+  return save;
+}
+
+/**
+ * GET /admin/api/v1/fonts/replacements
+ * List the font replacements with their status, and the revision to send with a change.
+ */
+router.get('/replacements', requireAuth, async (req, res) => {
+  try {
+    res.json(fontReplacements.read(await getReplacements(req.ctx), ALLFONTS_FILES, getCustomFontsDir()));
+  } catch (err) {
+    req.ctx.logger.error('fonts replacements list error:', err);
+    res.status(500).json({error: 'Failed to list font replacements'});
+  }
+});
+
+/**
+ * PUT /admin/api/v1/fonts/replacements
+ * Save the whole list as the setting fonts.replacements. It takes effect with the next POST /regenerate.
+ * Body: {revision, replacements: [{font, replacement}]}
+ *
+ * Returns the saved list like GET, or 409 if it was changed after the given revision. If the
+ * settings cannot be written, the code of the error is "not-writable". If the list is saved but its
+ * status cannot be read, all of it is returned as not applied yet.
+ */
+router.put('/replacements', requireAuth, requireSameOrigin, express.json(), async (req, res) => {
+  const ctx = req.ctx;
+  try {
+    const {revision, replacements} = req.body ?? {};
+    if (typeof revision !== 'string') {
+      return res.status(400).json({error: 'Missing revision'});
+    }
+    const {list, error} = fontReplacements.validate(replacements);
+    if (error) {
+      return res.status(400).json({error});
+    }
+    if (!(await saveReplacements(ctx, revision, list))) {
+      return res.status(409).json({error: 'The font replacements were changed in the meantime'});
+    }
+
+    ctx.logger.info('fonts replacements: saved %d', list.length);
+    try {
+      res.json(fontReplacements.read(list, ALLFONTS_FILES, getCustomFontsDir()));
+    } catch (err) {
+      // An error from here on must not say that the list was not saved
+      ctx.logger.error('fonts replacements status error:', err);
+      res.json(fontReplacements.readSaved(list));
+    }
+  } catch (err) {
+    ctx.logger.error('fonts replacements save error:', err);
+    if (NOT_WRITABLE.has(err.code)) {
+      return res.status(500).json({error: `The document server cannot change ${config.get('runtimeConfig.filePath')}`, code: 'not-writable'});
+    }
+    res.status(500).json({error: 'Failed to save font replacements'});
+  }
 });
 
 /**
