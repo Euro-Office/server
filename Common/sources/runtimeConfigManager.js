@@ -62,6 +62,10 @@ let runtimeConfigWatcherClosed = false;
 let runtimeConfigWatcherGeneration = 0;
 const RELOAD_DEBOUNCE_MS = 200;
 
+// Changes when the cache is set or cleared after a change of the file, so that a slow read from
+// before that does not bring old settings back.
+let cacheVersion = 0;
+
 /**
  * Get runtime configuration for the current context
  * @param {operationContext} ctx - Operation context
@@ -90,43 +94,127 @@ async function getConfigFromFile(ctx) {
 async function getConfig(ctx) {
   let config = nodeCache.get(configFileName);
   if (undefined === config) {
+    const version = cacheVersion;
     config = await getConfigFromFile(ctx);
+    if (version !== cacheVersion) {
+      // The file was changed while it was read
+      return getConfig(ctx);
+    }
     nodeCache.set(configFileName, config);
   }
   return config;
 }
+
+// The last change of the file. Changes run one after the other, so that none is based on settings
+// that another one is about to replace.
+let lastChange = Promise.resolve();
+
 /**
- * Save runtime configuration for the current context
- * @param {operationContext} ctx - Operation context
- * @param {Object} config - Configuration data to save
- * @returns {Object} Saved configuration object
+ * Write the runtime configuration. The cache only changes when the file was written.
+ * @param {function(): Promise<Object>} getNewConfig - Runs when all earlier changes are done
+ * @returns {Promise<Object>} Written configuration object
  */
-async function saveConfig(ctx, config) {
-  if (!configFilePath) {
-    throw new Error('runtimeConfig.filePath is not specified');
-  }
-  await fs.mkdir(path.dirname(configFilePath), {recursive: true});
-  let newConfig = await getConfig(ctx);
-  newConfig = utils.deepMergeObjects(newConfig || {}, config);
-  await fs.writeFile(configFilePath, JSON.stringify(newConfig, null, 2), 'utf8');
-  nodeCache.set(configFileName, newConfig);
-  return newConfig;
+function writeConfig(getNewConfig) {
+  const change = lastChange.then(async () => {
+    if (!configFilePath) {
+      throw new Error('runtimeConfig.filePath is not specified');
+    }
+    await fs.mkdir(path.dirname(configFilePath), {recursive: true});
+    const newConfig = await getNewConfig();
+    await fs.writeFile(configFilePath, JSON.stringify(newConfig, null, 2), 'utf8');
+    cacheVersion++;
+    nodeCache.set(configFileName, newConfig);
+    return newConfig;
+  });
+  lastChange = change.catch(() => {});
+  return change;
 }
 
 /**
- * Replace runtime configuration completely (no merging)
+ * An error for settings in the file that a change would lose or would get lost in.
+ * @param {string} problem
+ * @returns {Error}
+ */
+function invalidConfig(problem) {
+  return Object.assign(new Error(`${configFilePath} was not changed: ${problem}`), {code: 'INVALID_CONFIG'});
+}
+
+/**
+ * deepMergeObjects() leaves out an object where there is another value, such as a string.
+ * @param {Object} config - Settings in the file
+ * @param {Object} change - Settings to merge into them
+ * @param {string} parent - Name of the settings
+ * @throws {Error} If a part of the change would be left out
+ */
+function checkMerge(config, change, parent = '') {
+  for (const [key, value] of Object.entries(change)) {
+    if (!utils.isObject(value) || !config[key]) continue;
+    if (!utils.isObject(config[key])) {
+      throw invalidConfig(`${parent}${key} is not an object`);
+    }
+    checkMerge(config[key], value, `${parent}${key}.`);
+  }
+}
+
+/**
+ * Read the settings that a change is based on.
+ * @returns {Promise<Object>} Empty without a file
+ * @throws {Error} If there is a file that cannot be read: saving would lose all settings in it
+ */
+async function readConfigToChange() {
+  let configData;
+  try {
+    configData = await fs.readFile(configFilePath, 'utf8');
+  } catch (err) {
+    if (err.code === 'ENOENT') {
+      return {};
+    }
+    throw err;
+  }
+  let config;
+  try {
+    config = JSON.parse(configData);
+  } catch (err) {
+    throw invalidConfig(`it is not valid JSON, ${err.message}`);
+  }
+  if (!utils.isObject(config)) {
+    throw invalidConfig('it is not an object');
+  }
+  return config;
+}
+
+/**
+ * Save runtime configuration for the current context
+ * @param {operationContext} _ctx - Operation context
+ * @param {Object} config - Configuration data to save
+ * @returns {Object} Saved configuration object
+ */
+async function saveConfig(_ctx, config) {
+  return writeConfig(async () => {
+    const current = await readConfigToChange();
+    checkMerge(current, config);
+    return utils.deepMergeObjects(current, config);
+  });
+}
+
+/**
+ * Change runtime configuration with a function, for changes that saveConfig() cannot merge
+ * @param {operationContext} _ctx - Operation context
+ * @param {function(Object): Object} change - Gets the settings in the file and returns the new ones
+ * @returns {Object} Changed configuration object
+ */
+async function updateConfig(_ctx, change) {
+  return writeConfig(async () => change(await readConfigToChange()));
+}
+
+/**
+ * Replace runtime configuration completely (no merging), also if the file cannot be read
  * @param {operationContext} ctx - Operation context
- * @param {Object} config - Configuration data to replace with
+ * @param {function(Object|null): Object} getNewConfig - Gets the settings in the file, null if they cannot be read
  * @returns {Object} Replaced configuration object
  */
-async function replaceConfig(_ctx, config) {
-  if (!configFilePath) {
-    throw new Error('runtimeConfig.filePath is not specified');
-  }
-  await fs.mkdir(path.dirname(configFilePath), {recursive: true});
-  await fs.writeFile(configFilePath, JSON.stringify(config, null, 2), 'utf8');
-  nodeCache.set(configFileName, config);
-  return config;
+async function replaceConfig(ctx, getNewConfig) {
+  return writeConfig(async () => getNewConfig(await getConfigFromFile(ctx)));
 }
 
 /**
@@ -158,6 +246,7 @@ function handleConfigFileChange(eventTypeOrCurrent, filenameOrPrevious) {
 
       reloadTimer = setTimeout(() => {
         reloadTimer = null;
+        cacheVersion++;
         nodeCache.del(configFileName);
         operationContext.global.logger.info(`handleConfigFileChange reloading config: ${configFileName}`);
 
@@ -213,5 +302,6 @@ module.exports = {
   initRuntimeConfigWatcher,
   getConfig,
   saveConfig,
+  updateConfig,
   replaceConfig
 };
