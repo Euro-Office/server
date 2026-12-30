@@ -45,6 +45,7 @@ const util = require('util');
 const co = require('co');
 const constants = require('./../../Common/sources/constants');
 const commonDefines = require('./../../Common/sources/commondefines');
+const operationContext = require('./../../Common/sources/operationContext');
 const rabbitMQCore = require('./../../Common/sources/rabbitMQCore');
 const activeMQCore = require('./../../Common/sources/activeMQCore');
 
@@ -81,12 +82,17 @@ function initRabbit(pubsub, callback) {
         pubsub.channelReceive,
         queue,
         message => {
-          if (null != pubsub.channelReceive) {
-            if (message) {
-              pubsub.emit('message', message.content.toString());
-            }
-            pubsub.channelReceive.ack(message);
+          if (pubsub.isClose || pubsub.connection !== conn || !pubsub.channelReceive) {
+            return;
           }
+          if (message === null) {
+            // basic.cancel: reconnect to declare and bind a new exclusive queue.
+            clear(pubsub);
+            closeRabbit(conn).catch(err => operationContext.global.logger.warn('[AMQP] close for reconnect: %s', err?.message));
+            return;
+          }
+          pubsub.emit('message', message.content.toString());
+          pubsub.channelReceive.ack(message);
         },
         {noAck: false}
       );
