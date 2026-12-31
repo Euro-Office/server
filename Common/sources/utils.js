@@ -45,7 +45,7 @@ require('tls').DEFAULT_ECDH_CURVE = 'auto';
 
 const {pipeline} = require('node:stream/promises');
 const {buffer} = require('node:stream/consumers');
-const {Transform} = require('stream');
+const {Transform, pipeline: streamPipeline} = require('stream');
 const config = require('config');
 const fs = require('fs');
 const fsPromises = require('node:fs/promises');
@@ -531,6 +531,16 @@ function changeOptionsForCompatibilityWithRequest(options, httpAgentOptions, htt
     httpsAgentOptions.keepAlive = !!options.forever;
   }
 }
+
+// Return immediately so callers can consume the body while it downloads.
+function limitResponseStream(source, limit) {
+  const stream = new SizeLimitStream(limit);
+  streamPipeline(source, stream, () => {
+    // The consumer receives pipeline errors on the returned stream.
+  });
+  return stream;
+}
+
 /*
  * Downloads a URL and returns the response.
  * @param {operationContext.Context} ctx - The operation context.
@@ -608,12 +618,11 @@ async function downloadUrlPromise(
       response.data.destroy(error);
       throw error;
     }
-    const limitedStream = new SizeLimitStream(limit);
     if (returnStream) {
-      return {response, sha256: null, body: null, stream: response.data.pipe(limitedStream)};
+      return {response, sha256: null, body: null, stream: limitResponseStream(response.data, limit)};
     }
 
-    const body = await pipeline(response.data, limitedStream, buffer);
+    const body = await pipeline(response.data, new SizeLimitStream(limit), buffer);
     const sha256 = crypto.createHash('sha256').update(body).digest('hex');
     return {response, sha256, body, stream: null};
   } catch (err) {
@@ -786,12 +795,9 @@ async function httpRequest(ctx, method, uri, opt_headers, opt_body, opt_timeout,
       throw error;
     }
 
-    const limitedStream = new SizeLimitStream(opt_limit || Number.MAX_VALUE);
-    response.data.pipe(limitedStream);
-
     return {
       response,
-      stream: limitedStream
+      stream: limitResponseStream(response.data, opt_limit || Number.MAX_VALUE)
     };
   } catch (err) {
     if ('ERR_CANCELED' === err.code) {
