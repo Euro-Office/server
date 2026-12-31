@@ -502,13 +502,24 @@ function addExternalRequestOptions(ctx, uri, isInJwtToken, options, httpAgentOpt
 // The caller's handler runs first, so its own error (e.g. a WOPI redirect it intercepts) wins; then the hop check
 // addExternalRequestOptions sets for a direct request. Either one stops the hop by throwing.
 function chainBeforeRedirect(callerHandler, egressHandler) {
-  if (!callerHandler || !egressHandler) {
-    return callerHandler || egressHandler;
-  }
   return (redirectOptions, responseDetails, requestDetails) => {
-    callerHandler(redirectOptions, responseDetails, requestDetails);
-    egressHandler(redirectOptions, responseDetails, requestDetails);
+    callerHandler?.(redirectOptions, responseDetails, requestDetails);
+    egressHandler?.(redirectOptions, responseDetails, requestDetails);
+    keepAuthorizationOnHttpsUpgrade(redirectOptions, requestDetails);
   };
+}
+// axios 1.21 and later drop Authorization on any origin change before this hook runs, also on an http -> https
+// redirect to the same host. Put it back there, as follow-redirects alone and older axios versions did.
+function keepAuthorizationOnHttpsUpgrade(redirectOptions, requestDetails) {
+  const from = new URL(requestDetails.url);
+  const to = new URL(redirectOptions.href);
+  if ('http:' !== from.protocol || 'https:' !== to.protocol || from.hostname !== to.hostname || from.port || to.port) {
+    return;
+  }
+  const name = Object.keys(requestDetails.headers).find(key => 'authorization' === key.toLowerCase());
+  if (name) {
+    redirectOptions.headers[name] = requestDetails.headers[name];
+  }
 }
 // Canonicalize an external URI with the serializer the egress layer applies, so callers match on the exact bytes that will be fetched.
 function normalizeExternalUri(uri) {
