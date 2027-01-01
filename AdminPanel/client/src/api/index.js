@@ -1,3 +1,8 @@
+/*
+ * SPDX-FileCopyrightText: Euro-Office contributors
+ * Modified by Euro-Office contributors, see MODIFICATIONS.txt
+ */
+
 import {getApiBasePath, getDocServicePath} from '../utils/paths';
 
 const API_BASE_PATH = getApiBasePath();
@@ -25,6 +30,19 @@ const safeFetch = async (url, options = {}) => {
 export const fetchStatistics = async () => {
   const response = await safeFetch(`${API_BASE_PATH}/stat`, {credentials: 'include'});
   if (!response.ok) throw new Error('Failed to fetch statistics');
+  return response.json();
+};
+
+export const fetchResourceStats = async () => {
+  const response = await safeFetch(`${API_BASE_PATH}/stats/resources`, {credentials: 'include'});
+  if (response.status === 401) throw new Error('UNAUTHORIZED');
+  if (!response.ok) throw new Error('Failed to fetch resource statistics');
+  return response.json();
+};
+
+export const fetchStatsHistory = async since => {
+  const response = await safeFetch(`${API_BASE_PATH}/stats/history?since=${since}`, {credentials: 'include'});
+  if (!response.ok) throw new Error('Failed to fetch statistics history');
   return response.json();
 };
 

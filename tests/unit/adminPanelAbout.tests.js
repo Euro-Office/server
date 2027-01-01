@@ -77,13 +77,13 @@ describe('admin panel About', () => {
     }
   });
 
-  test('login and setup pages show the notice, statistics has no licence block', () => {
+  test('login and setup pages show the notice, dashboard has no licence block', () => {
     for (const page of ['pages/Login/LoginPage.js', 'pages/Setup/SetupPage.js']) {
       assert.match(fs.readFileSync(path.join(clientSrc, page), 'utf8'), /<LegalNotice \/>/, page);
     }
     const notice = fs.readFileSync(path.join(clientSrc, 'components/LegalNotice/LegalNotice.js'), 'utf8');
     assert.match(notice, /Modified version of ONLYOFFICE, originally developed by Ascensio System SIA, not affiliated/);
     assert.match(notice, /ABOUT\?\.links/);
-    assert.doesNotMatch(fs.readFileSync(path.join(clientSrc, 'pages/Statistics/index.js'), 'utf8'), /title='License'|No license/);
+    assert.doesNotMatch(fs.readFileSync(path.join(clientSrc, 'pages/Dashboard/Dashboard.js'), 'utf8'), /title='License'|No license/);
   });
 });

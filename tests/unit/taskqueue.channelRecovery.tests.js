@@ -246,7 +246,7 @@ describe('publishing while a channel is closed', () => {
     await initAll();
     const old = queue.channelConvertTask;
     brokerClosesChannel(old);
-    await queue.addTask({setVisibilityTimeout() {}}, 2);
+    await queue.addTask({setVisibilityTimeout() {}, setQueuedAt() {}}, 2);
     expect(old.sendToQueue).not.toHaveBeenCalled();
     expect(queue.addTaskStore).toHaveLength(1);
 
@@ -274,7 +274,7 @@ describe('publishing while a channel is closed', () => {
   test('a stored task waits for its own channel when another one is opened again', async () => {
     await initAll();
     brokerClosesChannel(queue.channelConvertTask);
-    await queue.addTask({setVisibilityTimeout() {}}, 2);
+    await queue.addTask({setVisibilityTimeout() {}, setQueuedAt() {}}, 2);
     brokerClosesChannel(queue.channelDelayed);
     core.createConfirmChannelPromise.mockRejectedValueOnce(new Error('test: channel limit'));
     await jest.advanceTimersByTimeAsync(core.RECONNECT_TIMEOUT);
@@ -357,7 +357,7 @@ describe('when a channel is not opened again alone', () => {
     expect(queue.channelConvertTask).toBeNull();
     // During the outage a task is kept, to be sent after the reconnect.
     await jest.advanceTimersByTimeAsync(60000);
-    await queue.addTask({setVisibilityTimeout() {}}, 2);
+    await queue.addTask({setVisibilityTimeout() {}, setQueuedAt() {}}, 2);
     expect(queue.addTaskStore).toHaveLength(1);
   });
 
