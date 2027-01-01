@@ -515,6 +515,35 @@
         }
       }
     },
+    "fonts": {
+      "type": "object",
+      "description": "Font settings of the document server",
+      "additionalProperties": false,
+      "x-scope": "admin",
+      "properties": {
+        "replacements": {
+          "type": "array",
+          "description": "Installed fonts to use for fonts that are missing. Takes effect when the fonts are regenerated.",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["font", "replacement"],
+            "properties": {
+              "font": {
+                "type": "string",
+                "description": "Name of the missing font",
+                "pattern": "^[^=#\\u0000-\\u001f\\u007f-\\u009f][^=\\u0000-\\u001f\\u007f-\\u009f]*$"
+              },
+              "replacement": {
+                "type": "string",
+                "description": "Name of the installed font to use instead",
+                "pattern": "^[^\\u0000-\\u001f\\u007f-\\u009f]+$"
+              }
+            }
+          }
+        }
+      }
+    },
     "adminPanel": {
       "type": "object",
       "additionalProperties": false,

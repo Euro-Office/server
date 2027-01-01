@@ -9,10 +9,11 @@ import styles from './Note.module.scss';
  * Note component for displaying different types of messages
  * @param {Object} props - Component properties
  * @param {('note'|'warning'|'tip'|'important')} props.type - Type of note to display
+ * @param {string} [props.title] - Title to show instead of the one of the type
  * @param {React.ReactNode} props.children - Content to display in the note
  * @returns {JSX.Element} Note component
  */
-function Note({type = 'note', children}) {
+function Note({type = 'note', title, children}) {
   const typeConfig = {
     note: {
       title: 'Note',
@@ -82,7 +83,7 @@ function Note({type = 'note', children}) {
     <div className={`${styles.noteContainer} ${config.className}`}>
       <div className={styles.header}>
         {config.icon}
-        <span className={styles.title}>{config.title}</span>
+        <span className={styles.title}>{title ?? config.title}</span>
       </div>
       <div className={styles.content}>{children}</div>
     </div>
