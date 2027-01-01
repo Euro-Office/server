@@ -163,7 +163,8 @@ describe('final-save saved-state handling', () => {
         false,
         1,
         'save-key',
-        expect.objectContaining({status: commonDefines.FileStatus.SaveVersion, statusInfo: 12})
+        expect.objectContaining({status: commonDefines.FileStatus.SaveVersion, statusInfo: 12}),
+        undefined
       );
     }
     expect(ack).toHaveBeenCalledWith(ctx, 'document', 'save-key');

@@ -200,7 +200,7 @@ describe('conditional document cleanup ownership', () => {
 
     await expect(docsCoServer.unlockWopiDoc(ctx, docId, 1, mask)).resolves.toBe(false);
 
-    expect(unlock).toHaveBeenCalledWith(ctx, expect.objectContaining({commonInfo: {lockId: 'original-lock'}}));
+    expect(unlock).toHaveBeenCalledWith(ctx, expect.objectContaining({commonInfo: {lockId: 'original-lock'}}), undefined);
     const rows = await taskResult.select(ctx, docId);
     if (action === 'removal') {
       expect(rows).toHaveLength(0);

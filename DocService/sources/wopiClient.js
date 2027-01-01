@@ -105,6 +105,16 @@ const templateFilesSizeCache = {};
 let shutdownFlag = false;
 // domain-separates this input format from future hashed derivations, not from the arbitrary keys the old formula issued
 const WOPI_DOC_ID_HASH_DOMAIN = 'wopi/doc-id/v2';
+// Euro-Office extension: marks the UNLOCK after a final save whose output was
+// held back, so that the host can tell the user. Other hosts should ignore it.
+// For a host that reads it:
+// - Say that the last save may be incomplete, not that edits are lost: a
+//   forced save may already have delivered all of them.
+// - Read it after checking the access token but before checking the lock: it can
+//   come with an UNLOCK that gets 409, and retries can repeat it.
+// - A later successful PutFile replaces it.
+// - An UNLOCK without it does not prove that the last save arrived.
+const SAVE_HELD_BACK_HEADERS = {'X-EuroOffice-SaveStatus': 'corrupted'};
 
 //patch mimeDB
 if (!mimeDB['application/vnd.visio2013']) {
@@ -1175,7 +1185,13 @@ async function lock(ctx, command, lockId, fileInfo, userAuth) {
   }
   return res;
 }
-async function unlock(ctx, wopiParams) {
+/**
+ * @param {operationContext.Context} ctx - The operation context
+ * @param {Object} wopiParams - The WOPI parameters of the session
+ * @param {boolean} [opt_saveHeldBack] - Tell the host that the output of the final save was held back
+ * @returns {Promise<boolean|undefined>} whether the request succeeded (or the host has no locks)
+ */
+async function unlock(ctx, wopiParams, opt_saveHeldBack) {
   let res = false;
   try {
     ctx.logger.info('wopi Unlock start');
@@ -1193,6 +1209,10 @@ async function unlock(ctx, wopiParams) {
       const headers = {'X-WOPI-Override': 'UNLOCK', 'X-WOPI-Lock': lockId};
       await wopiUtils.fillStandardHeaders(ctx, headers, uri, access_token);
       ctx.logger.debug('wopi Unlock request uri=%s headers=%j', uri, headers);
+      if (opt_saveHeldBack) {
+        ctx.logger.info('wopi Unlock tells the host about a held-back save: %j', SAVE_HELD_BACK_HEADERS);
+        Object.assign(headers, SAVE_HELD_BACK_HEADERS);
+      }
       const postRes = await wopiEgress.post(ctx, uri, {timeout: tenCallbackRequestTimeout, headers});
       ctx.logger.debug('wopi Unlock response headers=%j', postRes.response.headers);
     } else {
