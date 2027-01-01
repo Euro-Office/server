@@ -4,7 +4,8 @@
  */
 
 const {describe, test, expect, beforeAll, afterAll} = require('@jest/globals');
-const {Readable} = require('stream');
+const {Readable, PassThrough} = require('stream');
+const {pipeline} = require('node:stream/promises');
 const {buffer} = require('node:stream/consumers');
 const http = require('http');
 const express = require('express');
@@ -328,6 +329,29 @@ describe('HTTP Request Unit Tests', () => {
       expect(result).toBeDefined();
       expect(getStatusCode(result.response)).toBe(200);
       expect(JSON.parse(result.body.toString())).toEqual({success: true});
+    });
+
+    test.each([
+      ['downloadUrlPromise', (url, timeout) => utils.downloadUrlPromise(ctx, url, {timeout, returnStream: true})],
+      ['httpRequest', (url, timeout) => utils.httpRequest(ctx, 'GET', url, undefined, undefined, timeout)]
+    ])('%s propagates a stalled response body to the downstream pipeline', async (_, request) => {
+      const {stream, response} = await request(`${BASE_URL}/api/partial-response`, {connectionAndInactivity: '500ms'});
+      const client = new PassThrough();
+      const chunks = [];
+      client.on('data', chunk => chunks.push(chunk));
+
+      // Bound the wait even if the upstream error never reaches the returned stream.
+      const signal = AbortSignal.timeout(3000);
+      const error = await pipeline(stream, client, {signal}).catch(err => err);
+      expect(Buffer.concat(chunks).toString()).toBe('{"start": "This response');
+      expect(signal.aborted).toBe(false);
+      expect(error).toBeTruthy();
+      expect(error).toBe(response.data.errored);
+    });
+
+    test('httpRequest streams the complete body on success', async () => {
+      const {stream} = await utils.httpRequest(ctx, 'GET', `${BASE_URL}/api/data`);
+      expect(JSON.parse(await buffer(stream))).toEqual({success: true});
     });
 
     test.concurrent('wholeCycle triggers even when server starts sending data but does not complete', async () => {
