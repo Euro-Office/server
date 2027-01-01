@@ -75,58 +75,67 @@ router.patch('/', validateJWT, rawFileParser, async (req, res) => {
   }
 });
 
+/**
+ * @param {Object|null} currentConfig
+ * @param {string[]} paths - Settings to reset, such as "wopi.enable", or "*" for all
+ * @returns {Object} The settings without them. The admin password always stays
+ */
+function getResetConfig(currentConfig, paths) {
+  const passwordHash = currentConfig?.adminPanel?.passwordHash;
+  let resetConfig = {};
+
+  if (paths.includes('*')) {
+    if (passwordHash) {
+      resetConfig.adminPanel = {
+        passwordHash
+      };
+    }
+  } else {
+    resetConfig = JSON.parse(JSON.stringify(currentConfig));
+
+    paths.forEach(path => {
+      if (path && path !== '*') {
+        const pathParts = path.split('.');
+        let current = resetConfig;
+
+        for (let i = 0; i < pathParts.length - 1; i++) {
+          if (current && typeof current === 'object') {
+            current = current[pathParts[i]];
+          } else {
+            current = undefined;
+            break;
+          }
+        }
+
+        if (current && typeof current === 'object') {
+          delete current[pathParts[pathParts.length - 1]];
+        }
+      }
+    });
+
+    if (passwordHash) {
+      resetConfig.adminPanel = {
+        ...resetConfig.adminPanel,
+        passwordHash
+      };
+    }
+  }
+  return resetConfig;
+}
+
 router.post('/reset', validateJWT, rawFileParser, async (req, res) => {
   const ctx = req.ctx;
   try {
     ctx.logger.info('config reset start');
 
-    const currentConfig = await runtimeConfigManager.getConfig(ctx);
-    const passwordHash = currentConfig?.adminPanel?.passwordHash;
-
     const {paths} = JSON.parse(req.body);
-    let resetConfig = {};
-
-    if (paths.includes('*')) {
-      if (passwordHash) {
-        resetConfig.adminPanel = {
-          passwordHash
-        };
-      }
-    } else {
-      resetConfig = JSON.parse(JSON.stringify(currentConfig));
-
-      paths.forEach(path => {
-        if (path && path !== '*') {
-          const pathParts = path.split('.');
-          let current = resetConfig;
-
-          for (let i = 0; i < pathParts.length - 1; i++) {
-            if (current && typeof current === 'object') {
-              current = current[pathParts[i]];
-            } else {
-              current = undefined;
-              break;
-            }
-          }
-
-          if (current && typeof current === 'object') {
-            delete current[pathParts[pathParts.length - 1]];
-          }
-        }
-      });
-
-      if (passwordHash) {
-        resetConfig.adminPanel = {
-          ...resetConfig.adminPanel,
-          passwordHash
-        };
-      }
-    }
 
     if (tenantManager.isMultitenantMode(ctx) && !tenantManager.isDefaultTenant(ctx)) {
-      await tenantManager.replaceTenantConfig(ctx, resetConfig);
+      await tenantManager.replaceTenantConfig(ctx, getResetConfig(await runtimeConfigManager.getConfig(ctx), paths));
+    } else if (paths.includes('*')) {
+      await runtimeConfigManager.replaceConfig(ctx, currentConfig => getResetConfig(currentConfig, paths));
     } else {
-      await runtimeConfigManager.replaceConfig(ctx, resetConfig);
+      await runtimeConfigManager.updateConfig(ctx, currentConfig => getResetConfig(currentConfig, paths));
     }
 
     ctx.logger.info('Configuration reset successfully');

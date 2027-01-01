@@ -168,8 +168,6 @@ router.post('/rotate-keys', validateJWT, express.json(), async (req, res) => {
     ctx.initTenantCache();
     ctx.logger.info('WOPI key rotation start');
 
-    const currentConfig = await getConfig(ctx);
-
     const newWopiConfig = generateWopiKeys();
 
     const publicKey = ctx.getCfg('wopi.publicKey', cfgWopiPublicKey);
@@ -192,12 +190,13 @@ router.post('/rotate-keys', validateJWT, express.json(), async (req, res) => {
       }
     };
 
-    const newConfig = utils.deepMergeObjects(currentConfig, configUpdate);
-
+    let newConfig;
     if (tenantManager.isMultitenantMode(ctx) && !tenantManager.isDefaultTenant(ctx)) {
+      newConfig = utils.deepMergeObjects({}, await getConfig(ctx), configUpdate);
       await tenantManager.setTenantConfig(ctx, newConfig);
     } else {
-      await runtimeConfigManager.saveConfig(ctx, newConfig);
+      // Only the keys: the other settings may be changing at the same time
+      newConfig = await runtimeConfigManager.saveConfig(ctx, configUpdate);
     }
 
     res.status(200).json(newConfig);
