@@ -96,6 +96,7 @@ const cfgStorageExternalHost = config.get('storage.externalHost');
 const cfgExternalRequestDirectIfIn = config.get('externalRequest.directIfIn');
 const cfgExternalRequestAction = config.get('externalRequest.action');
 const cfgWinCa = config.util.cloneDeep(config.get('win-ca'));
+axios.defaults.headers.common['User-Agent'] = `Euro-Office-DocumentServer/${commonDefines.buildVersion}`;
 
 ca(cfgWinCa);
 
