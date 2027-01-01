@@ -51,7 +51,9 @@ const {isDocbuilderEnabled} = require('../docbuilderEnable');
 const router = express.Router();
 
 const cfgDocumentFormatsFile = config.get('services.CoAuthoring.server.documentFormatsFile');
-const cfgConvertServiceEnable = config.get('services.CoAuthoring.server.convertServiceEnable');
+const cfgConvertServiceEnable = config.has('services.CoAuthoring.server.convertServiceEnable')
+  ? config.get('services.CoAuthoring.server.convertServiceEnable')
+  : true;
 
 const LOCALE_SUBDIR = path.join('apps', 'documenteditor', 'main', 'locale');
 

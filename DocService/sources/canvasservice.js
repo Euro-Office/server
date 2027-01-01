@@ -709,6 +709,12 @@ function getFinalSaveState(row, operationId) {
     isCallbackAcceptedStatusInfo(row.status_info);
   return {own, last, pendingOwn};
 }
+// infraRetries came after 9.3.x: fall back to the default.json value for an
+// older operator-supplied default.json, whose final saves would otherwise
+// retry forever.
+function getSfcInfraRetryBudget(options) {
+  return options.infraRetries ?? 60;
+}
 // The longest a live final save keeps a pending status: its whole
 // infrastructure retry budget, as an upper bound (a randomized delay is at
 // most twice its base), so that every open computes the same expiry.
@@ -716,7 +722,8 @@ function getSfcRetryWindow(ctx) {
   const options = ctx.getCfg('services.CoAuthoring.callbackBackoffOptions', cfgCallbackBackoffOptions);
   const timeout = {...options.timeout, randomize: false};
   let window = 0;
-  for (let i = 0; i < options.infraRetries; ++i) {
+  const budget = getSfcInfraRetryBudget(options);
+  for (let i = 0; i < budget; ++i) {
     window += retry.createTimeout(Math.min(i, SFC_RETRY_DELAY_STEPS), timeout);
   }
   return options.timeout?.randomize ? 2 * window : window;
@@ -1634,7 +1641,7 @@ function getSfcInfraRetryDelay(ctx, cmd) {
 // Whether a final save has used up its infrastructure retry budget.
 function isSfcRetryBudgetExhausted(ctx, cmd) {
   const options = ctx.getCfg('services.CoAuthoring.callbackBackoffOptions', cfgCallbackBackoffOptions);
-  return getSfcInfraRetries(cmd) >= options.infraRetries;
+  return getSfcInfraRetries(cmd) >= getSfcInfraRetryBudget(options);
 }
 // Returns false when the infrastructure retry budget is used up; the save is
 // then abandoned instead of rescheduled.

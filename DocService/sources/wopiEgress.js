@@ -45,8 +45,8 @@ const ms = require('ms');
 const utils = require('./../../Common/sources/utils');
 const wopiUtils = require('./wopiUtils');
 
-const cfgWopiRequireIpFilterRule = config.get('wopi.requireIpFilterRule');
-const cfgWopiPinFirstHost = config.get('wopi.pinFirstHost');
+const cfgWopiRequireIpFilterRule = config.has('wopi.requireIpFilterRule') ? config.get('wopi.requireIpFilterRule') : true;
+const cfgWopiPinFirstHost = config.has('wopi.pinFirstHost') ? config.get('wopi.pinFirstHost') : true;
 const cfgIpFilterRules = config.get('services.CoAuthoring.ipfilter.rules');
 const cfgIpFilterErrorCode = config.get('services.CoAuthoring.ipfilter.errorcode');
 const cfgRequestFilteringAgent = config.get('services.CoAuthoring.request-filtering-agent');

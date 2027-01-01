@@ -157,6 +157,15 @@ function useFastBackoff() {
     path === 'services.CoAuthoring.callbackBackoffOptions' ? fast : fallback
   );
 }
+// callbackBackoffOptions as a default.json kept from 9.3.x has it: without
+// infraRetries. Returns the default.json value.
+function useOptionsWithoutInfraRetries() {
+  const {infraRetries, ...options} = config.get('services.CoAuthoring.callbackBackoffOptions');
+  operationContext.Context.prototype.getCfg.mockImplementation((path, fallback) =>
+    path === 'services.CoAuthoring.callbackBackoffOptions' ? options : fallback
+  );
+  return infraRetries;
+}
 // A newer save of a reopened document moves the row to UpdateVersion and, in
 // the same write, names itself on it.
 function newerSaveTakesRow() {
@@ -1129,6 +1138,28 @@ describe('final-save retries converge', () => {
       expect.anything(),
       expect.objectContaining({type: commonDefines.c_oPublishType.updateVersion, success: true})
     );
+  });
+
+  test('without infraRetries in the config, a persistent failure gives up after the default budget', async () => {
+    const budget = useOptionsWithoutInfraRetries();
+    taskResult.restoreInitialPassword.mockRejectedValue(new Error('SQL unavailable'));
+
+    await deliver(queued());
+
+    expect(await drainRetries({limit: budget + 5})).toBe(budget);
+    expect(delayed).toHaveLength(0);
+    expect(errors.some(message => message.includes('giving up'))).toBe(true);
+  });
+
+  test('without infraRetries in the config, a pending status still lasts the retry window', async () => {
+    useOptionsWithoutInfraRetries();
+    taskResult.restoreInitialPassword.mockRejectedValueOnce(new Error('SQL unavailable'));
+    await deliver(queued());
+    expect(row.status_info).toBe(commonDefines.CALLBACK_ACCEPTED_STATUS_INFO);
+
+    const expire = 5 * 60000;
+    now += expire + 1000;
+    expect(canvasservice.isUpdateVersionExpired(new operationContext.Context(), row, expire)).toBe(false);
   });
 
   test('a retry whose publication fails is retried in process with its state', async () => {
