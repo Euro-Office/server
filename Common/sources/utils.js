@@ -1740,7 +1740,10 @@ exports.getForgottenPartialName = function (forgottenFilesName) {
  * @returns {boolean} true if the file is the partial output of a save with CONVERT_CORRUPTED
  */
 exports.isForgottenPartial = function (forgottenPath, forgottenFilesName) {
-  return exports.getForgottenPartialName(forgottenFilesName) === path.basename(forgottenPath, path.extname(forgottenPath));
+  const name = path.basename(forgottenPath, path.extname(forgottenPath));
+  const partial = exports.getForgottenPartialName(forgottenFilesName);
+  // Older saves used the same unsuffixed name for every partial output.
+  return name === partial || (name.startsWith(partial) && /^-[0-9a-f]{32}$/.test(name.slice(partial.length)));
 };
 /**
  * @param {string[]} forgottenList - files of one document in the forgotten folder

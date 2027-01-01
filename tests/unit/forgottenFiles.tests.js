@@ -6,6 +6,7 @@
 const {afterEach, describe, expect, jest, test} = require('@jest/globals');
 const config = require('../../DocService/node_modules/config');
 const commonDefines = require('../../Common/sources/commondefines');
+const operationContext = require('../../Common/sources/operationContext');
 const utils = require('../../Common/sources/utils');
 const storage = require('../../Common/sources/storage/storage-base');
 const storageFs = require('../../Common/sources/storage/storage-fs');
@@ -178,5 +179,38 @@ describe('storage listing errors', () => {
 
     await expect(storage.listObjects(ctx, docId, forgottenDir)).resolves.toEqual([]);
     await expect(storage.listObjects(ctx, docId, forgottenDir, true)).rejects.toThrow('list failed');
+  });
+});
+
+describe('forgotten file commands', () => {
+  async function command(c) {
+    const req = {query: {c, key: docId}, headers: {}, get: () => undefined};
+    const res = {setHeader: jest.fn(), send: jest.fn()};
+    await docsCoServer.commandFromServer(req, res);
+    return JSON.parse(res.send.mock.calls[0][0]);
+  }
+
+  test('retrieves and deletes one copy at a time, regular file first', async () => {
+    const {deleteObject, deletePath} = mockDeletion();
+    const partial = `${docId}/${forgottenName}-partial-0123456789abcdef0123456789abcdef.docx`;
+    const files = [partial, forgottenPartialFile, forgottenFile];
+    const getCfg = operationContext.Context.prototype.getCfg;
+    jest.spyOn(operationContext.Context.prototype, 'getCfg').mockImplementation(function (key, fallback) {
+      return key === 'services.CoAuthoring.token.enable.request.inbox' ? false : getCfg.call(this, key, fallback);
+    });
+    jest.spyOn(storage, 'listObjects').mockImplementation(async () => files.slice().reverse());
+    jest.spyOn(storage, 'getSignedUrl').mockImplementation(async (_ctx, _base, file) => file);
+    jest.spyOn(utils, 'getBaseUrlByRequest').mockReturnValue('https://host.test');
+
+    for (const expected of [forgottenFile, partial, forgottenPartialFile]) {
+      await expect(command('getForgotten')).resolves.toMatchObject({error: 0, url: expected});
+      files.reverse();
+      await expect(command('deleteForgotten')).resolves.toMatchObject({error: 0});
+      expect(deleteObject).toHaveBeenLastCalledWith(expect.anything(), expected, forgottenDir);
+      files.splice(files.indexOf(expected), 1);
+    }
+    files.push(`${docId}-other/${forgottenName}.docx`);
+    await expect(command('getForgotten')).resolves.toMatchObject({error: commonDefines.c_oAscServerCommandErrors.DocumentIdError});
+    expect(deletePath).not.toHaveBeenCalled();
   });
 });
