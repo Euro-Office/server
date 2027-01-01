@@ -51,6 +51,7 @@ const docsCoServer = require('./DocsCoServer');
 const jwtService = require('./jwtService');
 const canvasService = require('./canvasservice');
 const wopiClient = require('./wopiClient');
+const wopiUtils = require('./wopiUtils');
 const storage = require('./../../Common/sources/storage/storage-base');
 const formatChecker = require('./../../Common/sources/formatchecker');
 const statsDClient = require('./../../Common/sources/statsdclient');
@@ -741,17 +742,18 @@ function getConverterHtmlHandler(req, res) {
 
       let wopiSrc = req.query['wopisrc'];
       const access_token = req.query['access_token'];
+      const access_header = req.query['access_header'];
       const targetext = req.query['targetext'];
       let docId = req.query['docid'];
       ctx.setDocId(docId);
       if (
-        !(wopiSrc && access_token && access_token && targetext && docId) ||
+        !(wopiSrc && wopiUtils.hasCredential({access_token, access_header}) && targetext && docId) ||
         constants.AVS_OFFICESTUDIO_FILE_UNKNOWN === formatChecker.getFormatFromString(targetext)
       ) {
         ctx.logger.debug(
           'convert-and-edit-handler invalid params: WOPISrc=%s; hasAccessToken=%s; targetext=%s; docId=%s',
           wopiSrc,
-          !!access_token,
+          wopiUtils.hasCredential({access_token, access_header}),
           targetext,
           docId
         );
@@ -783,7 +785,7 @@ function getConverterHtmlHandler(req, res) {
         const putRelativeRes = yield wopiClient.putRelativeFile(
           ctx,
           wopiSrc,
-          access_token,
+          {access_token, access_header},
           null,
           streamFactory,
           metadata.ContentLength,

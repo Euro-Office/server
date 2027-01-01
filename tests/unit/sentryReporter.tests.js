@@ -158,6 +158,21 @@ describe('sentry reporter', () => {
     expect(event.extra).toEqual({data: '{"key":"k","token":"[Filtered]"}', keep: 'mydoc=fine'});
   });
 
+  test('scrubs access_header queries and header values named like a token', () => {
+    const event = reporter.scrub({
+      message: 'GET https://ds/hosting/wopi/convert-and-edit-handler?wopisrc=x&access_header=X-Office-Access-Token%3A%20abc&targetext=docx',
+      extra: {
+        message:
+          'wopi GET request headers={"X-Office-Access-Token":"abc","X-WOPI-Lock":"l"} body={"access_header":"X-Office-Access-Token: abc\\nX-Other: d"}',
+        headers: {'x-office-access-token': 'abc', accept: 'json'}
+      }
+    });
+    expect(JSON.stringify(event)).not.toMatch(/abc/);
+    expect(event.message).toMatch(/access_header=\[Filtered\]&targetext=docx/);
+    expect(event.extra.message).toMatch(/"X-WOPI-Lock":"l"/);
+    expect(event.extra.headers.accept).toBe('json');
+  });
+
   test('shutdown flushes without closing, so reporting survives a log4js reconfigure', done => {
     appender.shutdown(() => {
       expect(Sentry.flush).toHaveBeenCalled();

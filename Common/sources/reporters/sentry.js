@@ -8,7 +8,9 @@ const util = require('util');
 const constants = require('../constants');
 
 const SECRETS = [
-  [/(\b(?:access_token|token|doc)=)[^&#\s"'\\]*/gi, '$1[Filtered]'],
+  [/(\b(?:access_token|access_header|token|doc)=)[^&#\s"'\\]*/gi, '$1[Filtered]'],
+  // header names posted as access_header are chosen by the host, so any field named like a token is filtered
+  [/(\\?"[^"\\]*(?:token|access_header)[^"\\]*\\?"\s*:\s*\\?")(?:[^"\\]|\\[^"])*/gi, '$1[Filtered]'],
   [/("authorization"\s*:\s*")[^"]*/gi, '$1[Filtered]'],
   [/(Bearer\s+)[^\s"'\\]+/gi, '$1[Filtered]'],
   [/\beyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[Filtered]']
